@@ -35,16 +35,24 @@ def create_work_order(
         )
         conn.commit()
         if cur.rowcount == 0:
-            row = conn.execute(
-                "SELECT wo_id, equipment_id, priority, status FROM work_orders WHERE wo_id = ?",
+            existing = conn.execute(
+                "SELECT wo_id, equipment_id, summary, priority, due, status FROM work_orders WHERE wo_id = ?",
                 (wo_id,),
             ).fetchone()
-            if row is not None:
+            if existing is not None:
+                if (
+                    existing["equipment_id"] != eq_id
+                    or existing["summary"] != summary
+                    or existing["priority"] != prio
+                    or existing["due"] != due
+                ):
+                    raise ValueError("Idempotency key reused with conflicting payload for create_work_order.")
                 return {
-                    "wo_id": row["wo_id"],
-                    "equipment_id": row["equipment_id"],
-                    "priority": row["priority"],
-                    "status": row["status"],
+                    "wo_id": existing["wo_id"],
+                    "equipment_id": existing["equipment_id"],
+                    "priority": existing["priority"],
+                    "status": existing["status"],
+                    "deduplicated": True,
                 }
         return {"wo_id": wo_id, "equipment_id": eq_id, "priority": prio, "status": "open"}
     finally:

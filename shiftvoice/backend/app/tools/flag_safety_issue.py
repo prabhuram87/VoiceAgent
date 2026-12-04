@@ -35,16 +35,22 @@ def flag_safety_issue(
         )
         conn.commit()
         if cur.rowcount == 0:
-            row = conn.execute(
-                "SELECT notice_id, equipment_id, supervisor_notified, status FROM safety_notices WHERE notice_id = ?",
+            existing = conn.execute(
+                "SELECT notice_id, equipment_id, description, supervisor_notified, status FROM safety_notices WHERE notice_id = ?",
                 (notice_id,),
             ).fetchone()
-            if row is not None:
+            if existing is not None:
+                if (
+                    existing["equipment_id"] != eq_id
+                    or existing["description"] != description
+                ):
+                    raise ValueError("Idempotency key reused with conflicting payload for flag_safety_issue.")
                 return {
-                    "notice_id": row["notice_id"],
-                    "equipment_id": row["equipment_id"],
-                    "supervisor_notified": bool(row["supervisor_notified"]),
-                    "status": row["status"],
+                    "notice_id": existing["notice_id"],
+                    "equipment_id": existing["equipment_id"],
+                    "supervisor_notified": bool(existing["supervisor_notified"]),
+                    "status": existing["status"],
+                    "deduplicated": True,
                 }
         logger.warning("SAFETY NOTICE %s for %s: Supervisor notified.", notice_id, eq_id)
         return {

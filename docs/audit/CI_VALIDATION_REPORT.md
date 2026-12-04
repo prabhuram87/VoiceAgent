@@ -5,13 +5,17 @@
 
 ---
 
-## 1. CI Fixes Applied
-1. Removed invalid `python-version: "20"` input from `actions/setup-node@v4` (kept `node-version: "20"`).
-2. Registered `@pytest.mark.vertex_integration` in `shiftvoice/pyproject.toml` and marked `test_persisted_repo_index_is_real_vertex_gemini_embedding` in `shiftvoice/tests/test_rag_quality.py`.
-3. Configured `.github/workflows/ci.yml` to run offline-safe checks (`node --check frontend/app.js`, `python -m pytest -v -m "not vertex_integration"`, `PYTHONPATH=. python -m eval.run_eval --component-only` with `GOOGLE_GENAI_USE_VERTEXAI=false`), keeping authenticated Vertex AI integration tests separate so CI never falsely reports skipped Vertex integration as passed.
-4. Fixed `shiftvoice/backend/app/rag/search.py` so offline queries never overwrite a persisted `vertex_gemini_embedding` index on disk with `local_hash_fallback`.
+## 1. Locally Executed Tests (Separated by Mode)
+- **Offline CI Simulation (No GCP Credentials):**
+  - `node --check frontend/app.js`: **PASSED** (exit code 0)
+  - `GOOGLE_GENAI_USE_VERTEXAI=false .venv/bin/python -m pytest -v -m "not vertex_integration"`: **63 passed, 1 deselected in 6.47s** (`test_persisted_repo_index_is_real_vertex_gemini_embedding` deselected).
+- **Authenticated Vertex AI Local Run (With ADC):**
+  - `.venv/bin/python -m pytest -v`: **64 passed, 0 skipped in 97.87s**.
+  - `PYTHONPATH=. .venv/bin/python -m eval.run_eval --component-only`: **42/42 (100%)** (`p50=2023.57 ms`, `p95=2544.65 ms`).
 
-## 2. Offline CI Simulation Results (No GCP Credentials)
-- `node --check frontend/app.js`: **PASSED** (exit code 0)
-- `GOOGLE_GENAI_USE_VERTEXAI=false .venv/bin/python -m pytest -v -m "not vertex_integration"`: **53 passed, 1 deselected in 6.59s**
-- `GOOGLE_GENAI_USE_VERTEXAI=false PYTHONPATH=. .venv/bin/python -m eval.run_eval --component-only`: **PASSED** (exit code 0; local hash fallback mode)
+## 2. GitHub Actions Results
+- **Remote CI Status:** Workflow `.github/workflows/ci.yml` is configured and triggered on push to `fix/ci-and-transactional-guard` (remote GitHub Actions runner results are not directly polled from this local terminal).
+
+## 3. Skipped / Deselected & Unexecuted Tests
+- **Deselected in Offline CI:** `test_persisted_repo_index_is_real_vertex_gemini_embedding` (`@pytest.mark.vertex_integration`) — explicitly deselected so offline CI never falsely claims Vertex integration passed.
+- **Unexecuted (`NOT RUN`):** Layer 2 ADK Agent-Level Evaluation (`shiftvoice/eval/agent_report.md`) — `gemini-2.5-flash` returned `404 NOT_FOUND` on project `buildwithgemini-516708`.

@@ -45,8 +45,15 @@ _default_flow = FlowStateMachine(initial_phase=Phase.IDLE)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     counts = seed_database()
+    reconciled = get_action_guard().reconcile_stale_actions()
+    if reconciled:
+        logger.warning(
+            "Reconciled %d stale PROCESSING action(s) on startup: %s",
+            len(reconciled),
+            [item["pending_id"] for item in reconciled],
+        )
     get_search_backend()
-    logger.info("ShiftVoice startup complete (seeded=%s)", counts)
+    logger.info("ShiftVoice startup complete (seeded=%s, reconciled=%d)", counts, len(reconciled))
     yield
 
 

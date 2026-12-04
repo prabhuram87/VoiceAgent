@@ -20,9 +20,18 @@ def log_handover(
         handover_id = f"HND-{digest}"
     else:
         handover_id = f"HND-{uuid.uuid4().hex[:6].upper()}"
+    shift = str(rec.get("shift", "Night->Morning"))
+    area = str(rec.get("area", "Line 3"))
+    equipment_id = str(rec["equipment_id"]).upper()
+    issue = str(rec["issue"])
+    action_taken = str(rec["action_taken"])
+    open_risk = str(rec["open_risk"])
+    follow_up_due = str(rec["follow_up_due"])
+    owner = str(rec["owner"])
+    severity = str(rec.get("severity", "high"))
     conn = get_connection()
     try:
-        conn.execute(
+        cur = conn.execute(
             """
             INSERT OR IGNORE INTO handovers
             (id, shift, area, equipment_id, issue, action_taken, open_risk, follow_up_due, owner, severity, status, created_at)
@@ -30,19 +39,55 @@ def log_handover(
             """,
             (
                 handover_id,
-                str(rec.get("shift", "Night->Morning")),
-                str(rec.get("area", "Line 3")),
-                str(rec["equipment_id"]).upper(),
-                str(rec["issue"]),
-                str(rec["action_taken"]),
-                str(rec["open_risk"]),
-                str(rec["follow_up_due"]),
-                str(rec["owner"]),
-                str(rec.get("severity", "high")),
+                shift,
+                area,
+                equipment_id,
+                issue,
+                action_taken,
+                open_risk,
+                follow_up_due,
+                owner,
+                severity,
                 utc_now_iso(),
             ),
         )
         conn.commit()
+        if cur.rowcount == 0:
+            existing = conn.execute(
+                """
+                SELECT id, shift, area, equipment_id, issue, action_taken, open_risk, follow_up_due, owner, severity, status
+                FROM handovers
+                WHERE id = ?
+                """,
+                (handover_id,),
+            ).fetchone()
+            if existing is not None:
+                persisted_rec = {
+                    "shift": existing["shift"],
+                    "area": existing["area"],
+                    "equipment_id": existing["equipment_id"],
+                    "issue": existing["issue"],
+                    "action_taken": existing["action_taken"],
+                    "open_risk": existing["open_risk"],
+                    "follow_up_due": existing["follow_up_due"],
+                    "owner": existing["owner"],
+                    "severity": existing["severity"],
+                }
+                if (
+                    existing["equipment_id"] != equipment_id
+                    or existing["issue"] != issue
+                    or existing["action_taken"] != action_taken
+                    or existing["open_risk"] != open_risk
+                    or existing["follow_up_due"] != follow_up_due
+                    or existing["owner"] != owner
+                ):
+                    raise ValueError("Idempotency key reused with conflicting payload for log_handover.")
+                return {
+                    "id": handover_id,
+                    "status": existing["status"],
+                    "handover_draft": persisted_rec,
+                    "deduplicated": True,
+                }
         return {"id": handover_id, "status": "saved", "handover_draft": rec}
     finally:
         conn.close()

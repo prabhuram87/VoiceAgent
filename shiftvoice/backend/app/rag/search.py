@@ -226,6 +226,10 @@ class LocalKnowledgeSearch:
         source_handover_id: str,
     ) -> None:
         """Immediately index a newly resolved knowledge entry into search."""
+        entry_key = f"kb#{entry_id}"
+        if any(item.get("id") == entry_key for item in self.meta):
+            return
+
         text = (
             f"[{equipment_id}] Symptom: {symptom} | Cause: {cause} | "
             f"Fix: {fix} (from {source_handover_id})"

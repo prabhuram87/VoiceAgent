@@ -197,6 +197,7 @@ class ActionGuard:
     def _ensure_pending_table(self) -> None:
         conn = get_connection()
         try:
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS pending_actions (
@@ -700,15 +701,19 @@ class ActionGuard:
                         SET status = 'FAILED',
                             completed_at = ?,
                             error_text = 'Lease expired during processing; requires reconciliation.'
-                        WHERE pending_id = ? AND status = 'PROCESSING'
+                        WHERE pending_id = ?
+                          AND status = 'PROCESSING'
+                          AND lease_expires_at IS NOT NULL
+                          AND lease_expires_at < ?
                         """,
-                        (check_now, row["pending_id"]),
+                        (check_now, row["pending_id"], check_now),
                     )
                     if cur.rowcount == 1:
                         conn.execute(
                             "UPDATE session_action_counts SET action_count = MAX(0, action_count - 1) WHERE session_id = ?",
                             (row["session_id"],),
                         )
+                        self._pending.pop(row["pending_id"], None)
                         reconciled.append(
                             {
                                 "pending_id": row["pending_id"],
@@ -721,6 +726,15 @@ class ActionGuard:
                 conn.commit()
             finally:
                 conn.close()
+        for item in reconciled:
+            log_audit(
+                item["session_id"],
+                "reconcile_stale_action",
+                tool_name=item["tool_name"],
+                payload={"pending_id": item["pending_id"], "idempotency_key": item["idempotency_key"]},
+                confirmed=False,
+                result={"status": "FAILED", "attempt_count": item["attempt_count"]},
+            )
         return reconciled
 
     def recover_failed_action(
@@ -809,6 +823,7 @@ class ActionGuard:
                                         (session_id,),
                                     )
                                     conn.commit()
+                                    self._pending.pop(pending_id, None)
                                     outcome = "execute"
             finally:
                 conn.close()
