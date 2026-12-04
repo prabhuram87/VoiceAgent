@@ -364,5 +364,13 @@
       "CNV-L3-001"
     ],
     "target_type": "equipment"
+  },
+  {
+    "term": "patta",
+    "lang": "hi",
+    "targets": [
+      "CNV-L3-001"
+    ],
+    "target_type": "equipment"
   }
 ]

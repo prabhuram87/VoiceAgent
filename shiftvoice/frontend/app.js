@@ -267,6 +267,12 @@
       if (data.auth_required && authTokenInput) {
         authTokenInput.style.display = "inline-block";
         if (!authTokenInput.value) authTokenInput.value = getAuthToken();
+        const logoutBtn = $("logout-btn");
+        const loginLink = $("login-link");
+        if (getAuthToken()) {
+          if (logoutBtn) logoutBtn.style.display = "inline-block";
+          if (loginLink) loginLink.style.display = "none";
+        }
       }
       noiseMode = filter === "off" ? "off" : serverNoiseBackend;
       updateNoiseButtonUI();
@@ -661,6 +667,31 @@
     refreshMetrics();
     refreshFloorState();
   };
+
+  // Hydrate operator preferences from /login.html if present
+  try {
+    const savedLang = localStorage.getItem("shiftvoice_lang");
+    if (savedLang && langSelect) langSelect.value = savedLang;
+    const savedRole = localStorage.getItem("shiftvoice_role");
+    if (savedRole && phaseSelect) {
+      phaseSelect.value = savedRole;
+      phasePill.textContent = savedRole;
+    }
+    const opName = localStorage.getItem("shiftvoice_operator");
+    const loginLink = $("login-link");
+    if (opName && loginLink) loginLink.textContent = opName;
+  } catch (_) {}
+
+  const logoutBtn = $("logout-btn");
+  if (logoutBtn) {
+    logoutBtn.onclick = () => {
+      try {
+        localStorage.removeItem("shiftvoice_token");
+        localStorage.removeItem("shiftvoice_operator");
+      } catch (_) {}
+      window.location.href = "/login.html";
+    };
+  }
 
   syncNoiseFromHealth();
   refreshFloorState();
