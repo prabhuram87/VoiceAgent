@@ -1,12 +1,17 @@
 """Gemini Live session manager for ShiftVoice.
 
-Manages one Gemini Live session per browser WebSocket:
+Manages one Gemini Live session per browser WebSocket using ``google-genai``
+Live API (``client.aio.live.connect`` + ``dispatch_tool_call``):
 - Streams 16 kHz 16-bit PCM mono audio from client to Gemini Live
 - Streams 24 kHz 16-bit PCM audio from Gemini Live to client
 - Handles built-in semantic VAD, interruption events, and optional push-to-talk
 - Enables input/output audio transcription
 - Dispatches function calls to registered tools
 - Supports mid-session system instruction updates on phase change
+
+Note: Text-mode agent evaluation and ADK orchestration live in
+``backend.app.tools.registry.run_adk_turn`` (Google ADK ``InMemoryRunner``
++ ``gemini-2.5-flash``), while real-time voice uses Gemini Live directly.
 """
 
 from __future__ import annotations
@@ -73,6 +78,7 @@ class LiveSessionManager:
         self._turn_speech_end_ts: Optional[float] = None
         self._first_audio_recorded: bool = False
         self._last_audio_in_ts: Optional[float] = None
+        self._last_client_flush_ms: Optional[float] = None
 
     def _build_config(self) -> types.LiveConnectConfig:
         """Build LiveConnectConfig with verified SDK types."""
@@ -103,16 +109,25 @@ class LiveSessionManager:
             pass
 
     async def update_system_instruction(self, instruction: str) -> None:
-        """Update system instruction mid-session via Live API send_context_update."""
+        """Update phase context mid-session safely.
+
+        Note: Live API ``send_context_update`` requires project-level allowlisting
+        (returns 1007 ``context_update is not enabled for the project`` when disabled),
+        so we inject a non-completing context turn via ``send_client_content``.
+        """
         self.system_instruction = instruction
         if self._live_session is not None:
             try:
-                await self._live_session.send_context_update(
-                    system_instruction=instruction
+                await self._live_session.send_client_content(
+                    turns=types.Content(
+                        role="user",
+                        parts=[types.Part.from_text(text=f"[System phase update]\n{instruction}")],
+                    ),
+                    turn_complete=False,
                 )
-                logger.info("Updated Live system instruction for session %s", self.session_id)
+                logger.info("Updated Live phase context for session %s", self.session_id)
             except Exception as exc:
-                logger.warning("Failed send_context_update: %s", exc)
+                logger.warning("Failed mid-session context update: %s", exc)
 
     async def inject_text_turn(self, text: str) -> None:
         """Send a text prompt into the active Live session."""
@@ -217,11 +232,28 @@ class LiveSessionManager:
         elif msg_type == "ptt_end":
             self._turn_speech_end_ts = time.perf_counter()
             self._first_audio_recorded = False
+            if data.get("client_flush_ms") is not None:
+                self._last_client_flush_ms = float(data["client_flush_ms"])
             if self._vad_disabled:
                 await session.send_realtime_input(activity_end=types.ActivityEnd())
         elif msg_type == "set_ptt_mode":
-            self._push_to_talk = bool(data.get("enabled", False))
-            await self.send_json({"type": "ptt_mode", "enabled": self._push_to_talk})
+            requested = bool(data.get("enabled", False))
+            self._push_to_talk = requested
+            if requested != self._vad_disabled:
+                logger.info(
+                    "set_ptt_mode=%s for session %s; VAD config (disabled=%s) is bound at session connect.",
+                    requested,
+                    self.session_id,
+                    self._vad_disabled,
+                )
+            await self.send_json({
+                "type": "ptt_mode",
+                "enabled": self._push_to_talk,
+                "vad_disabled_at_connect": self._vad_disabled,
+            })
+        elif msg_type == "client_metrics":
+            if data.get("client_flush_ms") is not None:
+                self._last_client_flush_ms = float(data["client_flush_ms"])
         elif msg_type == "set_noise_filter":
             self._noise_mode = str(data.get("mode", "off"))
             await self.send_json({"type": "noise_filter", "mode": self._noise_mode})
@@ -275,6 +307,7 @@ class LiveSessionManager:
                         "timestamp": time.time(),
                     })
                     self._first_audio_recorded = False
+                    self._turn_speech_end_ts = None
 
                 in_tr = getattr(server_content, "input_transcription", None)
                 if in_tr and getattr(in_tr, "text", None):

@@ -2,22 +2,24 @@
 
 from __future__ import annotations
 
+import hmac
 import logging
+import uuid
 from contextlib import asynccontextmanager
 from typing import Any, Optional
 
-from fastapi import FastAPI, HTTPException, Query, WebSocket
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from backend.app.audio.noise import make_noise_filter
+from backend.app.audio.noise import get_noise_backend_name, make_noise_filter
 from backend.app.config import ROOT_DIR, get_settings
 from backend.app.flow import FlowStateMachine, Phase
 from backend.app.guard import get_action_guard
 from backend.app.live_session import LiveSessionManager
-from backend.app.metrics import get_metrics
+from backend.app.metrics import get_aggregate_metrics, get_session_metrics
 from backend.app.store.db import log_audit
 from backend.app.store.seed import seed_database
 from backend.app.tools.lookup_equipment import get_glossary_resolver
@@ -50,13 +52,38 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="ShiftVoice", version="0.1.0", lifespan=lifespan)
 
+allowed_origins = [
+    o.strip() for o in settings.cors_allowed_origins.split(",") if o.strip()
+]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=allowed_origins,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-API-Key"],
 )
+
+
+def _check_token(candidate: Optional[str]) -> bool:
+    expected = get_settings().demo_access_token
+    if not expected:
+        return True
+    if not candidate:
+        return False
+    return hmac.compare_digest(candidate.strip(), expected)
+
+
+async def require_api_auth(
+    authorization: Optional[str] = Header(default=None),
+    x_api_key: Optional[str] = Header(default=None),
+) -> None:
+    if not get_settings().demo_access_token:
+        return
+    bearer = None
+    if authorization and authorization.lower().startswith("bearer "):
+        bearer = authorization[7:].strip()
+    if not (_check_token(bearer) or _check_token(x_api_key)):
+        raise HTTPException(status_code=401, detail="Unauthorized: valid Bearer token or X-API-Key required.")
 
 
 class PhaseRequest(BaseModel):
@@ -80,29 +107,38 @@ class GlossaryLearnRequest(BaseModel):
 
 @app.get("/health")
 async def health() -> JSONResponse:
+    s = get_settings()
     return JSONResponse(
         {
             "status": "ok",
             "service": "shiftvoice",
-            "live_model": settings.live_model,
-            "noise_filter": settings.noise_filter,
+            "live_model": s.live_model,
+            "noise_filter": s.noise_filter,
+            "noise_backend": get_noise_backend_name(
+                s.noise_filter, sample_rate=s.input_sample_rate
+            ),
+            "auth_required": bool(s.demo_access_token),
         }
     )
 
 
-@app.get("/api/metrics")
-async def api_metrics() -> JSONResponse:
-    return JSONResponse(get_metrics().snapshot())
+@app.get("/api/metrics", dependencies=[Depends(require_api_auth)])
+async def api_metrics(session_id: Optional[str] = Query(default=None)) -> JSONResponse:
+    if session_id:
+        return JSONResponse({"session_id": session_id, **get_session_metrics(session_id).snapshot()})
+    return JSONResponse(get_aggregate_metrics())
 
 
-@app.post("/api/phase")
+@app.post("/api/phase", dependencies=[Depends(require_api_auth)])
 async def api_phase(req: PhaseRequest) -> JSONResponse:
     try:
         target = Phase(req.phase.upper())
     except ValueError:
         raise HTTPException(status_code=400, detail=f"Invalid phase: {req.phase}")
 
-    if req.session_id and req.session_id in _active_sessions:
+    if req.session_id:
+        if req.session_id not in _active_sessions:
+            raise HTTPException(status_code=404, detail=f"Session '{req.session_id}' not found.")
         mgr, flow = _active_sessions[req.session_id]
         flow.transition(target, force=True)
         if req.listener_lang:
@@ -111,25 +147,23 @@ async def api_phase(req: PhaseRequest) -> JSONResponse:
         await mgr.send_json({"type": "phase_changed", "phase": flow.phase.value})
         return JSONResponse({"phase": flow.phase.value, "session_id": req.session_id})
 
-    for sid, (mgr, flow) in list(_active_sessions.items()):
-        flow.transition(target, force=True)
-        if req.listener_lang:
-            flow.listener_lang = req.listener_lang
-        await mgr.update_system_instruction(flow.build_system_instruction())
-        await mgr.send_json({"type": "phase_changed", "phase": flow.phase.value})
+    if _active_sessions:
+        raise HTTPException(
+            status_code=400,
+            detail="session_id is required when active sessions exist.",
+        )
 
     _default_flow.transition(target, force=True)
+    if req.listener_lang:
+        _default_flow.listener_lang = req.listener_lang
     return JSONResponse({"phase": _default_flow.phase.value})
 
 
-@app.post("/api/confirm")
+@app.post("/api/confirm", dependencies=[Depends(require_api_auth)])
 async def api_confirm(req: ConfirmRequest) -> JSONResponse:
     guard = get_action_guard()
-    metrics = get_metrics()
-    sid = req.session_id
-    if not sid:
-        pending = guard._pending.get(req.pending_id)
-        sid = pending.session_id if pending else "default"
+    sid = req.session_id or guard.get_pending_session_id(req.pending_id) or "default"
+    metrics = get_session_metrics(sid)
 
     res = guard.confirm_action(
         session_id=sid,
@@ -142,15 +176,31 @@ async def api_confirm(req: ConfirmRequest) -> JSONResponse:
     else:
         metrics.record_rejection()
 
-    if sid in _active_sessions:
+    if (res.get("executed") or res.get("cancelled")) and sid in _active_sessions:
         mgr, flow = _active_sessions[sid]
         flow.transition(Phase.QUERY, force=True)
         await mgr.update_system_instruction(flow.build_system_instruction())
         await mgr.send_json({"type": "phase_changed", "phase": flow.phase.value})
+        try:
+            if res.get("executed"):
+                sync_note = (
+                    f"[System notice: User confirmed action {req.pending_id} "
+                    f"({res.get('tool')}) in the UI. Execution result: {res.get('result')}. "
+                    f"Briefly acknowledge this to the user and continue.]"
+                )
+            else:
+                sync_note = (
+                    f"[System notice: User cancelled pending action {req.pending_id} in the UI. "
+                    f"Do not execute it. Briefly acknowledge cancellation.]"
+                )
+            await mgr.inject_text_turn(sync_note)
+        except Exception as exc:
+            logger.warning("Failed to synchronize Live session %s on UI confirm: %s", sid, exc)
+
     return JSONResponse(res)
 
 
-@app.post("/api/glossary/learn")
+@app.post("/api/glossary/learn", dependencies=[Depends(require_api_auth)])
 async def api_glossary_learn(req: GlossaryLearnRequest) -> JSONResponse:
     entry = get_glossary_resolver().learn_mapping(
         term=req.term,
@@ -167,10 +217,18 @@ async def ws_voice(
     websocket: WebSocket,
     lang: str = Query(default="hi-en"),
     ptt: bool = Query(default=False),
+    token: Optional[str] = Query(default=None),
 ) -> None:
+    if get_settings().demo_access_token:
+        auth_header = websocket.headers.get("authorization")
+        bearer = auth_header[7:].strip() if auth_header and auth_header.lower().startswith("bearer ") else None
+        if not (_check_token(token) or _check_token(bearer)):
+            await websocket.close(code=1008, reason="Unauthorized")
+            return
     await websocket.accept()
+    session_id = f"sess-{uuid.uuid4().hex[:8]}"
     flow = FlowStateMachine(initial_phase=_default_flow.phase, listener_lang=lang)
-    metrics = get_metrics()
+    metrics = get_session_metrics(session_id)
     noise_fn = make_noise_filter(
         mode=settings.noise_filter,
         sample_rate=settings.input_sample_rate,
@@ -179,10 +237,9 @@ async def ws_voice(
     mgr: Optional[LiveSessionManager] = None
 
     async def tool_exec(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
-        sid = mgr.session_id if mgr else "unknown"
         prev_phase = flow.phase
         result = await dispatch_tool_call(
-            session_id=sid,
+            session_id=session_id,
             tool_name=tool_name,
             args=args,
             metrics=metrics,
@@ -195,6 +252,7 @@ async def ws_voice(
 
     mgr = LiveSessionManager(
         websocket=websocket,
+        session_id=session_id,
         system_instruction=flow.build_system_instruction(),
         tools=get_live_tool_declarations(),
         tool_executor=tool_exec,

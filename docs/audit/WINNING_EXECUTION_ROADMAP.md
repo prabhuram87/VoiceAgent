@@ -1,20 +1,14 @@
-# ShiftVoice — Winning Execution Roadmap
+# ShiftVoice — Winning Execution Roadmap (Post-Sprint Status)
 
-Target: Lift ShiftVoice from **50.3 / 100 (Competitive with major improvements)** to **75+ / 100 (Strong contender / Potential winner-level)** by focusing strictly on high-ROI judging improvements.
+**Current Score:** **68.60 / 100** (up from **50.30 / 100**)  
+**Next Target:** **76+ / 100** by completing the remaining P0 UGC & live video items.
 
----
-
-## Roadmap Matrix
-
-| Priority | Criterion Affected | Current Weakness | Specific Change Required | Expected Measurable Outcome | Test / Evidence Needed | Effort | Dependencies |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **P0-1** | User Generated Content (10%) | 0 published posts, 0 demo videos, 0 engagement evidence (`0.0 / 5`). | Record 75–90s Cloud Run live demo video + 10s GIF; publish 3 LinkedIn posts + Dev.to/Medium architecture write-up per `USER_GENERATED_CONTENT_PLAN.md`. | Score lifts from `0.0/5` to `3.5–4.5/5` (+7 to +9 pts). | Live video URL, post URLs, engagement tracker screenshots. | 3–4 hrs | P0-2, P0-4 |
-| **P0-2** | Product Quality (25%) & Innovation (20%) | `app.js:234` handover card stays blank; `/api/confirm` desyncs Live model; `Start Briefing` skips `BRIEF` phase; `noiseMode="off"` overrides server env. | Fix `msg.result.result?.handover_draft` in `app.js`; call `mgr.inject_text_turn()` in `/api/confirm`; trigger `POST /api/phase` (`BRIEF`) on `Start Briefing`; read initial `noiseMode` from `/health`. | 100% UI state sync during live demo (Handover, Confirm, Briefing, Noise). | Browser E2E test + recorded video showing all 4 cards updating live. | 1.5 hrs | None |
-| **P0-3** | Gemini Enterprise (25%) & Product Quality (25%) | `embeddings.npz` on disk is 256-dim hash fallback; `cross-language` 66.7%, `unanswerable` 50.0%. | Re-index `data/embeddings.npz` with `gemini-embedding-001` (3072-dim); tune `min_score` & lexical boost (`+0.25` in `search.py:74`). | `cross-language` >= 83%, `unanswerable` >= 100% (`4/4`). | Updated `eval/report.md` showing 3072-dim index & improved scores. | 1 hr | Vertex AI ADC |
-| **P0-4** | Product Quality (25%) | Live E2E voice-to-voice (Hinglish, Tanglish, barge-in) is unverified by tests. | Run scripted WebSocket/mic test against Cloud Run URL covering Hinglish handover, barge-in flush (<300 ms), Tanglish briefing, and KB write-back. | Verified E2E voice loop + measured interruption flush latency. | Console/server logs + screen recording of Cloud Run session. | 1 hr | P0-2 |
-| **P1-1** | Gemini Enterprise (25%) | `google-adk` is dead code (`build_adk_tools` unused); `eval/run_eval.py` mocks `handover`/`actions`. | Wire `google-adk` `Agent` + `Runner` into `eval/run_eval.py` (using `TEXT_MODEL=gemini-2.5-flash`) for real tool-calling evaluation, and/or remove unsupported runtime ADK claims. | Genuine ADK + `gemini-2.5-flash` execution in evals; zero dead claims. | `eval/run_eval.py` output with real ADK tool-call accuracy. | 2–3 hrs | Vertex AI ADC |
-| **P1-2** | Product Quality (25%) | `guard.py:64-76` skips validation on flat `log_handover` args; 60s TTL too tight for Q&A; global shared state across sessions. | Validate flat & nested `log_handover` payloads; bump TTL to 120–180s; key `ActionGuard`, `MetricsCollector`, and `FlowStateMachine` by `session_id`. | Zero cross-session leakage; 100% schema enforcement on flat/nested args. | New unit tests in `tests/test_guard.py` & multi-session test. | 1.5 hrs | None |
-| **P1-3** | Product Quality (25%) | WS disconnect stops mic with no auto-reconnect; PTT toggle drops active mic. | Add exponential-backoff WS reconnect in `app.js` and preserve `micStream` across PTT mode toggle. | Zero manual mic restarts needed on transient WS drop or PTT toggle. | Manual browser reconnect test. | 1 hr | None |
-| **P1-4** | Gemini Enterprise (25%) & Business Impact (20%) | SQLite & `.npz` are ephemeral on Cloud Run; `flag_safety_issue` is a mock. | Persist DB/index to GCS bucket (or Firestore/Cloud SQL) and add optional Slack/email webhook for `flag_safety_issue`. | Zero data loss across Cloud Run revisions; real supervisor alert. | Cloud Run revision restart test + webhook payload screenshot. | 3–4 hrs | GCP IAM |
-| **P2-1** | Product Quality (25%) | Leftover `shiftvaani.db`, stale `.venv/bin/pytest` shebang, `pytest` in prod `requirements.txt`, `CORSMiddleware` wildcard + credentials. | Delete `shiftvaani.db`, recreate `.venv`, split `requirements-dev.txt`, restrict CORS origins. | Cleaner, smaller Docker image & security posture. | `docker build` + `pytest -v`. | 30 min | None |
-| **P2-2** | Business Impact (20%) | Noise benchmark uses 440 Hz sine wave; no timed human baseline. | Benchmark `eval/mix_noise.py` with real speech clips at 0/5/10 dB SNR + run 5-query timed comparison (ShiftVoice vs manual SOP/ticket search). | Reproducible SNR accuracy table + real time-saved metric. | Logged benchmark results in `eval/report.md`. | 2 hrs | Sample WAVs |
+| ID | Criterion | Status | Evidence / Remaining Action | Effort |
+| :--- | :--- | :--- | :--- | :--- |
+| **P0-2** | Product Quality & Innovation | **DONE** | Fixed `app.js` handover card, `Start Briefing` phase switch, `/api/confirm` Live sync, `/health` `noise_backend` (`45/45` pytest pass). | — |
+| **P0-3** | Gemini Enterprise & Product Quality | **DONE** | Rebuilt 3072-dim `gemini-embedding-001` index (`embeddings_info.json`), `42/42 (100%)` component eval (`eval/report.md`). | — |
+| **P1-2 / P1-3** | Product Quality | **DONE** | Per-session isolation, atomic once-only `confirm_action`, 120s TTL, flat+nested `log_handover` validation, WS reconnect & PTT mic preservation. | — |
+| **P1-1** | Gemini Enterprise | **PARTIAL** | ADK `Agent`/`InMemoryRunner` wired in `registry.py` & `eval/run_eval.py`; `agent_report.md` is `NOT RUN` because `gemini-2.5-flash` returned `404` on `buildwithgemini-516708`. | 15 min (once model enabled) |
+| **P0-1 / P0-4** | User Generated Content (10%) & Innovation (20%) | **NEXT (P0)** | Record 75–90s Cloud Run live demo video (`JUDGE_DEMO_SCRIPT.md`), publish 3 LinkedIn posts (`USER_GENERATED_CONTENT_PLAN.md`), and log real URLs/engagement. | 1–2 hrs |
+| **P1-4** | Gemini Enterprise & Business Impact | **OPEN** | Persist SQLite/vectors to GCS or Cloud SQL/Firestore; add real webhook adapter for `flag_safety_issue`. | 3–4 hrs |
+| **P2-1 / P2-2** | Product Quality & Business Impact | **OPEN** | Remove leftover `shiftvaani.db`, split dev `requirements.txt`, run >85 dB real speech WER benchmark. | 2 hrs |

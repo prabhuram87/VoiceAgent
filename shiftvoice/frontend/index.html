@@ -30,6 +30,7 @@
         <option value="en">Listener: English</option>
       </select>
 
+      <input id="auth-token-input" type="password" placeholder="Access Token" style="display:none; width:140px;" aria-label="Access Token" />
       <button id="mic-mode-btn" type="button">Mic: Open</button>
       <button id="noise-btn" type="button">Noise Filter: OFF</button>
       <button id="briefing-btn" type="button">Start Briefing</button>
@@ -114,6 +115,7 @@
     <span>p95: <strong id="m-p95">— ms</strong></span>
     <span>Noise Overhead: <strong id="m-noise">0 ms</strong></span>
     <span>Interruptions: <strong id="m-interrupts">0</strong></span>
+    <span>Audio Flush: <strong id="m-flush">— ms</strong></span>
     <span>Tokens (In / Out): <strong id="m-tokens">0 / 0</strong></span>
     <span>Est. Cost: <strong id="m-cost">$0.0000</strong></span>
   </footer>

@@ -21,14 +21,17 @@ class Settings(BaseSettings):
     live_model: str = "gemini-live-2.5-flash-native-audio"
     text_model: str = "gemini-2.5-flash"
     embedding_model: str = "gemini-embedding-001"
+    require_vertex_embeddings: bool = False
 
     input_sample_rate: int = 16000
     output_sample_rate: int = 24000
     noise_filter: str = "off"
 
-    min_score: float = 0.35
+    min_score: float = 0.74
     max_actions_per_session: int = 10
-    confirmation_ttl_seconds: int = 60
+    confirmation_ttl_seconds: int = 120
+    demo_access_token: str = ""
+    cors_allowed_origins: str = "http://localhost:8080,http://localhost:8081,https://shiftvoice-929502934701.us-central1.run.app"
     db_path: str = "data/shiftvoice.db"
     embeddings_path: str = "data/embeddings.npz"
 

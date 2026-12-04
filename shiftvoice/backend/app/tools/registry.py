@@ -1,12 +1,28 @@
-"""Tool declarations, ADK FunctionTool wrappers, and guarded dispatcher."""
+"""Tool declarations, ADK FunctionTool wrappers, and guarded dispatcher.
+
+Architecture note:
+- Real-time bidirectional 16 kHz / 24 kHz PCM audio sessions in
+  ``backend.app.live_session.LiveSessionManager`` use ``google-genai``'s
+  ``client.aio.live.connect`` + ``dispatch_tool_call``.
+- Text-mode agent orchestration and agent-level evaluation use Google ADK
+  (``google.adk.agents.Agent`` + ``google.adk.runners.InMemoryRunner``) with
+  ``build_adk_tools()`` and ``run_adk_turn()`` backed by ``TEXT_MODEL``
+  (default ``gemini-2.5-flash``).
+"""
 
 from __future__ import annotations
 
+import os
+import time
 from typing import Any, Optional
 
+from google.adk.agents import Agent
+from google.adk.runners import InMemoryRunner
 from google.adk.tools import FunctionTool
 from google.genai import types
 
+from backend.app.config import get_settings
+from backend.app.flow import FlowStateMachine, Phase
 from backend.app.guard import get_action_guard
 from backend.app.store.db import log_audit
 from backend.app.tools.check_spare_stock import check_spare_stock
@@ -210,43 +226,202 @@ async def dispatch_tool_call(
     return {"error": f"Unknown tool: {tool_name}"}
 
 
-def build_adk_tools(session_id: str) -> list[FunctionTool]:
-    """Create Google ADK FunctionTool wrappers for orchestration / eval."""
+def build_adk_tools(
+    session_id: str,
+    metrics: Optional[Any] = None,
+    flow: Optional[Any] = None,
+) -> list[FunctionTool]:
+    """Create Google ADK FunctionTool wrappers routed through dispatch_tool_call."""
 
-    def adk_lookup_equipment(term: str, area: str = "") -> dict[str, Any]:
-        """Resolve spoken equipment or part name to equipment_id."""
-        return lookup_equipment(term=term, area=area or None)
-
-    def adk_search_knowledge(query: str, lang: str = "", top_k: int = 4) -> dict[str, Any]:
-        """Search manuals, tickets, handovers, and knowledge entries."""
-        return search_knowledge(query=query, lang=lang or None, top_k=top_k)
-
-    def adk_get_briefing(area: str = "Line 3", shift: str = "Morning") -> dict[str, Any]:
-        """Get open handover and work order items sorted by severity."""
-        return get_briefing(area=area, shift=shift)
-
-    def adk_check_spare_stock(part_id: str) -> dict[str, Any]:
-        """Check spare part stock quantity and bin location."""
-        return check_spare_stock(part_id=part_id)
-
-    def adk_propose_action(tool: str, args: dict[str, Any]) -> dict[str, Any]:
-        """Propose a write action for user confirmation."""
-        return get_action_guard().propose_action(session_id=session_id, tool_name=tool, args=args)
-
-    def adk_confirm_action(pending_id: str, user_confirmed: bool) -> dict[str, Any]:
-        """Confirm or cancel a pending write action."""
-        return get_action_guard().confirm_action(
+    async def _lookup_equipment(term: str, area: str = "") -> dict[str, Any]:
+        """Resolve spoken equipment or spare part name (English, Hindi, Tamil) to canonical equipment_id."""
+        return await dispatch_tool_call(
             session_id=session_id,
-            pending_id=pending_id,
-            user_confirmed=user_confirmed,
-            executor=execute_write_tool,
+            tool_name="lookup_equipment",
+            args={"term": term, "area": area or None},
+            metrics=metrics,
+            flow=flow,
         )
 
+    async def _search_knowledge(query: str, lang: str = "", top_k: int = 4) -> dict[str, Any]:
+        """Search manuals, past tickets, handovers, and resolved knowledge entries."""
+        return await dispatch_tool_call(
+            session_id=session_id,
+            tool_name="search_knowledge",
+            args={"query": query, "lang": lang or None, "top_k": top_k},
+            metrics=metrics,
+            flow=flow,
+        )
+
+    async def _get_briefing(area: str = "Line 3", shift: str = "Morning") -> dict[str, Any]:
+        """Get open handover and work order items sorted by severity for shift briefing."""
+        return await dispatch_tool_call(
+            session_id=session_id,
+            tool_name="get_briefing",
+            args={"area": area, "shift": shift},
+            metrics=metrics,
+            flow=flow,
+        )
+
+    async def _check_spare_stock(part_id: str) -> dict[str, Any]:
+        """Check spare part stock quantity and bin location."""
+        return await dispatch_tool_call(
+            session_id=session_id,
+            tool_name="check_spare_stock",
+            args={"part_id": part_id},
+            metrics=metrics,
+            flow=flow,
+        )
+
+    async def _propose_action(tool: str, args: dict[str, Any]) -> dict[str, Any]:
+        """Propose a write action for user confirmation without executing it yet."""
+        return await dispatch_tool_call(
+            session_id=session_id,
+            tool_name="propose_action",
+            args={"tool": tool, "args": args},
+            metrics=metrics,
+            flow=flow,
+        )
+
+    async def _confirm_action(pending_id: str, user_confirmed: bool) -> dict[str, Any]:
+        """Confirm or cancel a previously proposed pending write action."""
+        return await dispatch_tool_call(
+            session_id=session_id,
+            tool_name="confirm_action",
+            args={"pending_id": pending_id, "user_confirmed": user_confirmed},
+            metrics=metrics,
+            flow=flow,
+        )
+
+    _lookup_equipment.__name__ = "lookup_equipment"
+    _search_knowledge.__name__ = "search_knowledge"
+    _get_briefing.__name__ = "get_briefing"
+    _check_spare_stock.__name__ = "check_spare_stock"
+    _propose_action.__name__ = "propose_action"
+    _confirm_action.__name__ = "confirm_action"
+
     return [
-        FunctionTool(adk_lookup_equipment),
-        FunctionTool(adk_search_knowledge),
-        FunctionTool(adk_get_briefing),
-        FunctionTool(adk_check_spare_stock),
-        FunctionTool(adk_propose_action),
-        FunctionTool(adk_confirm_action),
+        FunctionTool(_lookup_equipment),
+        FunctionTool(_search_knowledge),
+        FunctionTool(_get_briefing),
+        FunctionTool(_check_spare_stock),
+        FunctionTool(_propose_action),
+        FunctionTool(_confirm_action),
     ]
+
+
+def _configure_adk_env() -> None:
+    """Ensure ADK's underlying GenAI client inherits ShiftVoice Vertex/API settings."""
+    settings = get_settings()
+    if settings.google_genai_use_vertexai:
+        os.environ.setdefault("GOOGLE_GENAI_USE_VERTEXAI", "true")
+        if settings.google_cloud_project:
+            os.environ.setdefault("GOOGLE_CLOUD_PROJECT", settings.google_cloud_project)
+        if settings.google_cloud_location:
+            os.environ.setdefault("GOOGLE_CLOUD_LOCATION", settings.google_cloud_location)
+    else:
+        os.environ.setdefault("GOOGLE_GENAI_USE_VERTEXAI", "false")
+        if settings.gemini_api_key:
+            os.environ.setdefault("GEMINI_API_KEY", settings.gemini_api_key)
+
+
+def build_adk_agent(
+    session_id: str,
+    flow: Optional[FlowStateMachine] = None,
+    metrics: Optional[Any] = None,
+    model: Optional[str] = None,
+) -> Agent:
+    """Build a Google ADK Agent configured with ShiftVoice prompt cards and tools."""
+    _configure_adk_env()
+    settings = get_settings()
+    active_flow = flow or FlowStateMachine(initial_phase=Phase.QUERY)
+    return Agent(
+        name="shiftvoice_agent",
+        model=model or settings.text_model,
+        instruction=active_flow.build_system_instruction(),
+        tools=build_adk_tools(session_id=session_id, metrics=metrics, flow=active_flow),
+    )
+
+
+async def run_adk_turn(
+    session_id: str,
+    user_text: str,
+    flow: Optional[FlowStateMachine] = None,
+    metrics: Optional[Any] = None,
+    model: Optional[str] = None,
+    app_name: str = "shiftvoice_adk",
+) -> dict[str, Any]:
+    """Run one text-mode agentic turn via Google ADK Agent + InMemoryRunner."""
+    settings = get_settings()
+    selected_model = model or settings.text_model
+    agent = build_adk_agent(
+        session_id=session_id,
+        flow=flow,
+        metrics=metrics,
+        model=selected_model,
+    )
+    runner = InMemoryRunner(agent=agent, app_name=app_name)
+    adk_session = await runner.session_service.create_session(
+        app_name=app_name,
+        user_id=session_id,
+    )
+
+    t0 = time.perf_counter()
+    tool_calls: list[dict[str, Any]] = []
+    tool_responses: list[dict[str, Any]] = []
+    text_parts: list[str] = []
+    tokens_in = 0
+    tokens_out = 0
+
+    try:
+        async for event in runner.run_async(
+            user_id=session_id,
+            session_id=adk_session.id,
+            new_message=types.Content(
+                role="user",
+                parts=[types.Part.from_text(text=user_text)],
+            ),
+        ):
+            usage = getattr(event, "usage_metadata", None)
+            if usage is not None:
+                tokens_in += int(getattr(usage, "prompt_token_count", 0) or 0)
+                tokens_out += int(
+                    getattr(usage, "candidates_token_count", None)
+                    or getattr(usage, "response_token_count", 0)
+                    or 0
+                )
+                if metrics is not None:
+                    metrics.record_usage(usage)
+
+            content = getattr(event, "content", None)
+            parts = getattr(content, "parts", None) or []
+            for part in parts:
+                fc = getattr(part, "function_call", None)
+                if fc is not None:
+                    tool_calls.append({
+                        "name": fc.name,
+                        "args": dict(fc.args) if fc.args else {},
+                    })
+                fr = getattr(part, "function_response", None)
+                if fr is not None:
+                    tool_responses.append({
+                        "name": fr.name,
+                        "response": fr.response,
+                    })
+                part_text = getattr(part, "text", None)
+                if part_text and getattr(event, "author", "") != "user":
+                    text_parts.append(part_text)
+    finally:
+        await runner.close()
+
+    latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    return {
+        "session_id": session_id,
+        "model": selected_model,
+        "text": "\n".join(text_parts).strip(),
+        "tool_calls": tool_calls,
+        "tool_responses": tool_responses,
+        "latency_ms": latency_ms,
+        "tokens_in": tokens_in,
+        "tokens_out": tokens_out,
+    }

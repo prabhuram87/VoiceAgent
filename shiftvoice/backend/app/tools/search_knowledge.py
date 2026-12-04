@@ -25,12 +25,19 @@ def search_knowledge(
     """Search manuals, past tickets, handovers, and resolved knowledge entries."""
     settings = get_settings()
     k = max(1, min(int(top_k), 4))
-    passages = get_search_backend().search(query=query, lang=lang, top_k=k)
+    backend = get_search_backend()
+    passages = backend.search(query=query, lang=lang, top_k=k)
     top_score = passages[0]["score"] if passages else 0.0
-    found = bool(passages and top_score >= settings.min_score)
+    is_local_fallback = backend.index_info.get("backend") == "local_hash_fallback"
+    effective_min_score = (
+        min(settings.min_score, 0.35)
+        if is_local_fallback
+        else max(settings.min_score, 0.74)
+    )
+    found = bool(passages and top_score >= effective_min_score)
     return {
         "found": found,
-        "min_score": settings.min_score,
+        "min_score": effective_min_score,
         "top_score": top_score,
         "passages": passages if found else [],
     }

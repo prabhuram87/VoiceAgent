@@ -20,8 +20,14 @@ def test_endpoints_and_phase_override():
     assert r.json()["phase"] == "BRIEF"
 
 
-def test_knowledge_write_back_and_requery():
+def test_knowledge_write_back_and_requery(tmp_path, monkeypatch):
+    from backend.app.rag.search import LocalKnowledgeSearch
+    import backend.app.tools.search_knowledge as sk_mod
+
     seed_database()
+    isolated_search = LocalKnowledgeSearch(embeddings_path=tmp_path / "test_emb.npz")
+    monkeypatch.setattr(sk_mod, "_search_backend", isolated_search)
+
     res = save_knowledge_entry(
         equipment_id="CHK-L3-007",
         symptom="Checkweigher oscillating +/-15g on 500g pack",
