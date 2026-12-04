@@ -30,7 +30,7 @@ from backend.app.flow import FlowStateMachine, Phase
 from backend.app.guard import get_action_guard
 from backend.app.live_session import LiveSessionManager
 from backend.app.metrics import get_aggregate_metrics, get_session_metrics
-from backend.app.store.db import log_audit
+from backend.app.store.db import get_connection, log_audit
 from backend.app.store.seed import seed_database
 from backend.app.tools.lookup_equipment import get_glossary_resolver
 from backend.app.tools.registry import (
@@ -168,6 +168,57 @@ async def api_metrics(
         _assert_session_owner(session_id, principal)
         return JSONResponse({"session_id": session_id, **get_session_metrics(session_id).snapshot()})
     return JSONResponse(get_aggregate_metrics())
+
+
+@app.get("/api/floor-state")
+async def api_floor_state(principal: str = Depends(require_api_auth)) -> JSONResponse:
+    """Return real-time Line 3 equipment status, spare parts stock, and work orders from SQLite."""
+    conn = get_connection()
+    try:
+        eq_rows = conn.execute("SELECT id, name, area, type FROM equipment ORDER BY id LIMIT 6").fetchall()
+        open_handovers = conn.execute(
+            "SELECT id, equipment_id, severity, issue, status FROM handovers WHERE status = 'open'"
+        ).fetchall()
+        wo_rows = conn.execute(
+            "SELECT wo_id, equipment_id, summary, priority, due, status FROM work_orders ORDER BY created_at DESC LIMIT 5"
+        ).fetchall()
+        stock_rows = conn.execute(
+            "SELECT part_id, name, qty, bin FROM stock ORDER BY qty ASC, part_id ASC LIMIT 6"
+        ).fetchall()
+        mutations = conn.execute(
+            "SELECT COUNT(*) FROM audit_log WHERE event_type = 'confirm_executed'"
+        ).fetchone()[0]
+
+        sev_by_eq: dict[str, str] = {}
+        for h in open_handovers:
+            eq_id = h["equipment_id"]
+            sev = str(h["severity"]).lower()
+            rank = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+            if eq_id not in sev_by_eq or rank.get(sev, 9) < rank.get(sev_by_eq[eq_id], 9):
+                sev_by_eq[eq_id] = sev
+
+        equipment = [
+            {
+                "id": r["id"],
+                "name": r["name"],
+                "area": r["area"],
+                "type": r["type"],
+                "status": sev_by_eq.get(r["id"], "running").upper(),
+            }
+            for r in eq_rows
+        ]
+        stock = [dict(r) for r in stock_rows]
+        work_orders = [dict(r) for r in wo_rows]
+        return JSONResponse(
+            {
+                "equipment": equipment,
+                "stock": stock,
+                "work_orders": work_orders,
+                "committed_mutations": int(mutations),
+            }
+        )
+    finally:
+        conn.close()
 
 
 @app.post("/api/phase")

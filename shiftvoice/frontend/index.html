@@ -3,16 +3,28 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ShiftVoice — Voice Shift Handover</title>
+  <title>ShiftVoice — Shop-Floor Voice HUD</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
   <header class="topbar">
-    <div class="brand">
-      <span>ShiftVoice</span>
+    <div class="brand-group">
+      <div class="brand-mark" aria-hidden="true">SV</div>
+      <div>
+        <div class="brand-title">
+          <span>ShiftVoice</span>
+          <span class="hud-tag">LINE 3 · SHOP-FLOOR HUD</span>
+        </div>
+        <div class="brand-sub">Packaging Line 3 · Hinglish / Tanglish / English · Vertex AI Gemini Live</div>
+      </div>
+    </div>
+
+    <div class="hud-status">
+      <span id="conn-status" class="pill disconnected" aria-live="polite">STANDBY</span>
       <span id="phase-pill" class="pill phase">IDLE</span>
       <span id="lang-badge" class="pill">Lang: auto</span>
-      <span id="conn-status" class="pill disconnected" aria-live="polite">Disconnected</span>
+      <span class="pill hud-metric">FIRST-AUDIO <strong id="hud-first-audio">— ms</strong></span>
+      <span class="pill hud-metric">SQLite WAL · Atomic</span>
     </div>
 
     <div class="controls">
@@ -35,58 +47,67 @@
       <button id="noise-btn" type="button">Noise Filter: OFF</button>
       <button id="briefing-btn" type="button">Start Briefing</button>
       <button id="connect-btn" class="primary" type="button">Connect</button>
-      <button id="mic-btn" class="primary" type="button" disabled>Start Mic</button>
       <button id="ptt-btn" type="button" style="display:none;">Hold to Talk</button>
     </div>
   </header>
 
   <main class="grid">
-    <!-- Left: Live Transcript -->
-    <section class="col">
-      <div class="card" style="flex:1;">
-        <h2>Live Transcript</h2>
-        <div id="transcript-list" class="transcript-list" aria-live="polite" aria-label="Live transcript"></div>
-        <div class="text-bar">
-          <input id="text-input" type="text" aria-label="Text fallback message" placeholder="Type fallback message (Hinglish / Tanglish / English)..." />
-          <button id="send-text-btn" type="button">Send</button>
+    <!-- Column 1: Live Voice & Bilingual Transcript -->
+    <section class="col hud-panel">
+      <div class="panel-header">
+        <h2>1. LIVE VOICE &amp; BILINGUAL TRANSCRIPT</h2>
+        <span class="panel-sub">16kHz PCM In · 24kHz Out</span>
+      </div>
+
+      <div class="mic-bar">
+        <button id="mic-btn" class="mic-hero" type="button" disabled>Start Live Mic</button>
+        <div class="wave-box" aria-hidden="true">
+          <div class="wave-line" id="wave-line"></div>
         </div>
+      </div>
+
+      <div id="transcript-list" class="transcript-list" aria-live="polite" aria-label="Live transcript"></div>
+
+      <div class="text-bar">
+        <input id="text-input" type="text" aria-label="Text fallback message" placeholder="Type Hinglish / Tanglish / English turn..." />
+        <button id="send-text-btn" class="primary" type="button">Send</button>
       </div>
     </section>
 
-    <!-- Center: Understood As, Sources, Confirmation -->
-    <section class="col">
-      <div class="card">
-        <h2>Understood As</h2>
-        <div id="understood-box" class="kv-list">
-          <div class="kv-key">Equipment</div><div id="u-equipment">—</div>
-          <div class="kv-key">Intent</div><div id="u-intent">—</div>
-          <div class="kv-key">Glossary Match</div><div id="u-glossary">—</div>
-        </div>
+    <!-- Column 2: Floor State & Real-Time DB Mutations -->
+    <section class="col hud-panel">
+      <div class="panel-header">
+        <h2>2. FLOOR STATE &amp; REAL-TIME DB MUTATIONS</h2>
+        <span class="panel-sub">SQLite WAL · <span id="committed-count">0</span> committed</span>
       </div>
 
-      <div class="card">
-        <h2>Sources & Citations</h2>
-        <div id="sources-list" class="list-scroll">
-          <div class="item-box">No sources retrieved yet.</div>
-        </div>
+      <div id="floor-equipment-grid" class="floor-grid">
+        <div class="equip-card"><div class="equip-top"><span class="mono">MTR-L3-014</span><span class="badge warn">LOADING</span></div><div class="equip-name">Line 3 Equipment</div></div>
       </div>
 
       <div id="confirm-card" class="card confirm-card" style="display:none;" role="alertdialog" aria-labelledby="confirm-heading">
-        <h2 id="confirm-heading">Action Confirmation Required</h2>
-        <div id="confirm-text"></div>
+        <div class="card-head">
+          <h3 id="confirm-heading">ACTION CONFIRMATION REQUIRED (120s TTL)</h3>
+        </div>
+        <div id="confirm-text" class="confirm-body"></div>
         <div class="confirm-actions">
-          <button id="confirm-yes-btn" class="success" type="button">YES — Confirm</button>
+          <button id="confirm-yes-btn" class="success" type="button">YES — Confirm &amp; Commit</button>
           <button id="confirm-no-btn" class="danger" type="button">NO — Cancel</button>
         </div>
       </div>
-    </section>
 
-    <!-- Right: Action Log, Handover Record, Briefing List -->
-    <section class="col">
       <div class="card">
-        <h2>Handover Record (Live)</h2>
+        <div class="card-head">
+          <h3>UNDERSTOOD AS &amp; HANDOVER RECORD (LIVE)</h3>
+        </div>
+        <div id="understood-box" class="kv-list">
+          <div class="kv-key">Equipment</div><div id="u-equipment" class="mono">—</div>
+          <div class="kv-key">Intent</div><div id="u-intent">—</div>
+          <div class="kv-key">Glossary Match</div><div id="u-glossary">—</div>
+        </div>
+        <hr class="sep" />
         <div id="handover-fields" class="kv-list">
-          <div class="kv-key">Equipment</div><div id="h-equipment">—</div>
+          <div class="kv-key">Equipment</div><div id="h-equipment" class="mono">—</div>
           <div class="kv-key">Issue</div><div id="h-issue">—</div>
           <div class="kv-key">Action Taken</div><div id="h-action">—</div>
           <div class="kv-key">Open Risk</div><div id="h-risk">—</div>
@@ -96,15 +117,45 @@
       </div>
 
       <div class="card">
-        <h2>Briefing Items</h2>
-        <div id="briefing-list" class="list-scroll">
-          <div class="item-box">Click "Start Briefing" or say "briefing".</div>
+        <div class="card-head">
+          <h3>STORE SPARE-PARTS INVENTORY</h3>
+          <span class="panel-sub">SQLite Stock</span>
+        </div>
+        <div id="stock-list" class="list-scroll compact-list"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h3>ACTION &amp; AUDIT LOG</h3>
+        </div>
+        <div id="action-log" class="list-scroll"></div>
+      </div>
+    </section>
+
+    <!-- Column 3: Cited Enterprise Sources & Briefing -->
+    <section class="col hud-panel">
+      <div class="panel-header">
+        <h2>3. CITED ENTERPRISE SOURCES &amp; BRIEFING</h2>
+        <span class="panel-sub">Vertex RAG · Zero Hallucination</span>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h3>SOURCES &amp; CITATIONS</h3>
+          <span class="panel-sub">min_score gated</span>
+        </div>
+        <div id="sources-list" class="list-scroll tall-scroll">
+          <div class="item-box muted-box">No sources retrieved yet. Ask a maintenance question to see cited manuals &amp; tickets.</div>
         </div>
       </div>
 
       <div class="card">
-        <h2>Action & Audit Log</h2>
-        <div id="action-log" class="list-scroll"></div>
+        <div class="card-head">
+          <h3>SHIFT BRIEFING ITEMS (SAFETY FIRST)</h3>
+        </div>
+        <div id="briefing-list" class="list-scroll">
+          <div class="item-box muted-box">Click "Start Briefing" or say "briefing".</div>
+        </div>
       </div>
     </section>
   </main>
@@ -113,9 +164,9 @@
     <span>Last Latency: <strong id="m-last">— ms</strong></span>
     <span>Median (p50): <strong id="m-p50">— ms</strong></span>
     <span>p95: <strong id="m-p95">— ms</strong></span>
+    <span>Audio Flush: <strong id="m-flush">— ms</strong></span>
     <span>Noise Overhead: <strong id="m-noise">0 ms</strong></span>
     <span>Interruptions: <strong id="m-interrupts">0</strong></span>
-    <span>Audio Flush: <strong id="m-flush">— ms</strong></span>
     <span>Tokens (In / Out): <strong id="m-tokens">0 / 0</strong></span>
     <span>Est. Cost: <strong id="m-cost">$0.0000</strong></span>
   </footer>

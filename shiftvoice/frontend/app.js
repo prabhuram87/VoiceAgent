@@ -164,9 +164,45 @@
     for (const p of passages) {
       const box = document.createElement("div");
       box.className = "item-box";
-      box.innerHTML = `<button class="citation-link" type="button">${p.source}#${p.section}</button> (score: ${p.score?.toFixed(2) ?? "?"})<div>${p.text}</div>`;
+      const isSafety = /SAF-01|safety|bypass|loto/i.test(`${p.source} ${p.text}`);
+      const safetyTag = isSafety ? '<span class="badge safety">SAFETY CRITICAL</span>' : "";
+      box.innerHTML = `<div class="citation-head"><button class="citation-link" type="button">${p.source}#${p.section}</button><span>${safetyTag} (${p.score?.toFixed(2) ?? "?"})</span></div><div>${p.text}</div>`;
       el.appendChild(box);
     }
+  }
+
+  async function refreshFloorState() {
+    try {
+      const res = await fetch("/api/floor-state", { headers: authHeaders() });
+      if (!res.ok) return;
+      const data = await res.json();
+      const countEl = $("committed-count");
+      if (countEl && data.committed_mutations != null) {
+        countEl.textContent = String(data.committed_mutations);
+      }
+      const grid = $("floor-equipment-grid");
+      if (grid && Array.isArray(data.equipment)) {
+        grid.innerHTML = "";
+        for (const eq of data.equipment) {
+          const st = String(eq.status || "running").toLowerCase();
+          const card = document.createElement("div");
+          card.className = `equip-card ${st}`;
+          card.innerHTML = `<div class="equip-top"><span class="mono">${eq.id}</span><span class="badge ${st}">${eq.status}</span></div><div class="equip-name" title="${eq.name}">${eq.name}</div><div class="equip-area">${eq.area}</div>`;
+          grid.appendChild(card);
+        }
+      }
+      const stockEl = $("stock-list");
+      if (stockEl && Array.isArray(data.stock)) {
+        stockEl.innerHTML = "";
+        for (const item of data.stock) {
+          const row = document.createElement("div");
+          row.className = "stock-row";
+          const qtyClass = Number(item.qty) <= 0 ? "zero" : "ok";
+          row.innerHTML = `<span><span class="mono">${item.part_id}</span> · Bin ${item.bin}</span><span class="stock-qty ${qtyClass}">Avail: ${item.qty}</span>`;
+          stockEl.appendChild(row);
+        }
+      }
+    } catch (_) {}
   }
 
   const SEVERITY_ORDER = { critical: 0, high: 1, medium: 2, low: 3 };
@@ -303,6 +339,14 @@
         const flushMs = flushAudioPlayback();
         const flushEl = $("m-flush");
         if (flushEl) flushEl.textContent = `${flushMs} ms`;
+        const lastMsg = transcriptList.lastElementChild;
+        if (lastMsg && lastMsg.dataset.speaker === "agent") {
+          lastMsg.classList.add("interrupted");
+          const meta = lastMsg.querySelector(".meta");
+          if (meta && !meta.querySelector(".badge")) {
+            meta.insertAdjacentHTML("beforeend", ' <span class="badge critical">INTERRUPTED</span>');
+          }
+        }
         finalizeTranscript("agent");
         refreshMetrics();
         break;
@@ -316,10 +360,13 @@
         finalizeTranscript("agent");
         refreshMetrics();
         break;
-      case "latency":
+      case "latency": {
         $("m-last").textContent = `${msg.latency_ms} ms`;
+        const hudLat = $("hud-first-audio");
+        if (hudLat) hudLat.textContent = `${Math.round(msg.latency_ms)} ms`;
         refreshMetrics();
         break;
+      }
       case "phase_changed":
         phasePill.textContent = msg.phase;
         phaseSelect.value = msg.phase;
@@ -483,16 +530,20 @@
     };
     source.connect(workletNode);
     micActive = true;
-    micBtn.textContent = "Stop Mic";
+    micBtn.textContent = "Stop Live Mic";
     micBtn.className = "danger";
+    const wave = $("wave-line");
+    if (wave) wave.classList.add("active");
   }
 
   function stopMic() {
     if (workletNode) { workletNode.disconnect(); workletNode = null; }
     if (micStream) { micStream.getTracks().forEach((t) => t.stop()); micStream = null; }
     micActive = false;
-    micBtn.textContent = "Start Mic";
-    micBtn.className = "primary";
+    micBtn.textContent = "Start Live Mic";
+    micBtn.className = "mic-hero";
+    const wave = $("wave-line");
+    if (wave) wave.classList.remove("active");
   }
 
   connectBtn.onclick = connectWs;
@@ -588,6 +639,7 @@
     confirmCard.style.display = "none";
     currentPendingId = null;
     refreshMetrics();
+    refreshFloorState();
   };
 
   confirmNoBtn.onclick = async () => {
@@ -607,8 +659,11 @@
     confirmCard.style.display = "none";
     currentPendingId = null;
     refreshMetrics();
+    refreshFloorState();
   };
 
   syncNoiseFromHealth();
+  refreshFloorState();
   setInterval(refreshMetrics, 5000);
+  setInterval(refreshFloorState, 8000);
 })();
