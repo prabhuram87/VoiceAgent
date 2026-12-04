@@ -1,1 +1,157 @@
-# VoiceAgent
+# ShiftVoice — Real-Time Voice Shift-Handover & Maintenance Agent
+
+**ShiftVoice** is a real-time, voice-to-voice shift-handover and plant maintenance knowledge agent built on **Gemini Live (Vertex AI)**, **FastAPI**, **Google ADK**, and **SQLite** for Packaging Line 3 technicians. It supports **English**, **Hinglish** (Hindi-English), and **Tanglish** (Tamil-English).
+
+- **Live Demo (Cloud Run):** https://shiftvoice-929502934701.us-central1.run.app
+- **Health Endpoint:** https://shiftvoice-929502934701.us-central1.run.app/health
+
+---
+
+## Key Features
+
+1. **Real-Time Bidirectional Voice (Gemini Live API):**
+   - 16 kHz mono 16-bit PCM input from browser `AudioWorklet` -> FastAPI WebSocket (`/ws/voice`) -> Vertex AI `gemini-live-2.5-flash-native-audio`.
+   - 24 kHz PCM audio playback with instant client-side queue flush on barge-in/interruption.
+   - Built-in server-side semantic VAD, live input/output audio transcriptions, and optional **Push-to-Talk** mode.
+2. **Server-Side Phase State Machine (`flow.py`):**
+   - Deterministic transitions: `IDLE -> CAPTURE -> BRIEF -> QUERY -> CONFIRM -> QUERY`, with mid-session `send_context_update` prompt card switching.
+   - **CAPTURE:** Collects all 6 required handover fields (`equipment_id`, `issue`, `action_taken`, `open_risk`, `follow_up_due`, `owner`) one follow-up at a time.
+   - **BRIEF:** Delivers up to 5 open items safety-first with `source#section` citations (including hidden-risk items such as bypassed sensors).
+3. **Multilingual Glossary & Cross-Language RAG:**
+   - Resolves 44+ English/Hindi/Tamil slang terms (e.g., *dabba sealer*, *mudal motor*, *conveyor motor*) via exact, normalized, and `rapidfuzz` matching; triggers clarification when ambiguous (`confidence < 0.8` or 2+ candidates).
+   - Indexes manuals, past tickets, and handovers using `gemini-embedding-001` (with offline hash-embedding fallback) and enforces `MIN_SCORE` refusal when no verified match exists.
+   - **Knowledge Write-Back:** Resolved faults saved via `save_knowledge_entry` are immediately indexed into vector search for instant re-query.
+4. **Confirmation Guardrails (`guard.py`):**
+   - Write tools (`log_handover`, `create_work_order`, `flag_safety_issue`, `save_knowledge_entry`) never execute directly.
+   - Enforces `propose_action` -> spoken read-back -> `confirm_action` with 60s TTL, SHA-256 argument hash verification, input validation, per-session rate limiting, and SQLite `audit_log`.
+5. **Noise Handling & Live Metrics:**
+   - Pluggable server-side noise suppressor (`off | rnnoise | deepfilter`) with per-chunk latency tracking.
+   - Real-time footer metrics and `GET /api/metrics` (turn latency p50/p95, noise overhead, interruptions, token usage, configurable cost).
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Browser["Browser UI (AudioWorklet 16kHz PCM In / 24kHz PCM Out)"] <-->|WebSocket /ws/voice| FastAPI["FastAPI Server (main.py)"]
+    FastAPI --> Noise["Noise Suppressor (off / rnnoise / deepfilter)"]
+    Noise --> Live["Gemini Live Session (live_session.py)"]
+    FastAPI --> Flow["Phase State Machine (IDLE -> CAPTURE -> BRIEF -> QUERY -> CONFIRM)"]
+    Live <-->|Function Calls| Registry["Tool Registry & ADK Tools"]
+    Registry --> ReadTools["Read Tools: lookup_equipment, search_knowledge, get_briefing, check_spare_stock"]
+    Registry --> Guard["ActionGuard (propose_action -> 60s TTL + SHA-256 -> confirm_action)"]
+    Guard --> WriteTools["Write Tools: log_handover, create_work_order, flag_safety_issue, save_knowledge_entry"]
+    ReadTools --> SQLite["SQLite + Vector Index (data/shiftvoice.db, embeddings.npz)"]
+    WriteTools --> SQLite
+```
+
+---
+
+## Repository Structure
+
+```text
+shiftvoice/
+├── backend/app/
+│   ├── main.py              # FastAPI app, /ws/voice, /api/*, /health
+│   ├── live_session.py      # Gemini Live session manager
+│   ├── flow.py              # Server-side phase state machine
+│   ├── guard.py             # Confirmation gate, validators, rate limits
+│   ├── metrics.py           # p50/p95 latency, usage, cost tracking
+│   ├── audio/noise.py       # Pluggable noise suppressor
+│   ├── prompts/             # Compact phase prompt cards (.md)
+│   ├── rag/                 # ingest.py, search.py, glossary.py
+│   ├── store/               # db.py, schema.sql, seed.py
+│   └── tools/               # Read/write tools + registry.py
+├── data/                    # Equipment, stock, glossary, manuals, tickets, handovers
+├── frontend/                # index.html, app.js, audio-worklet.js, styles.css
+├── eval/                    # cases.jsonl (42 cases), run_eval.py, mix_noise.py, report.md
+├── tests/                   # Unit & integration tests (pytest)
+├── Dockerfile
+├── deploy.sh
+├── requirements.txt
+└── .env.example
+```
+
+---
+
+## Local Setup (Under 10 Steps)
+
+1. **Clone and enter the project directory:**
+   ```bash
+   git clone https://github.com/sakthinathan/VoiceAgent.git
+   cd VoiceAgent/shiftvoice
+   ```
+2. **Create a virtual environment and install dependencies:**
+   ```bash
+   uv venv .venv && source .venv/bin/activate
+   uv pip install -r requirements.txt
+   ```
+3. **Configure environment variables:**
+   ```bash
+   cp .env.example .env
+   # Set GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION=us-central1
+   ```
+4. **Authenticate with Google Cloud (Vertex AI):**
+   ```bash
+   gcloud auth application-default login
+   gcloud auth application-default set-quota-project YOUR_GCP_PROJECT_ID
+   ```
+5. **Seed SQLite & build the knowledge vector index:**
+   ```bash
+   PYTHONPATH=. python -m backend.app.store.seed
+   PYTHONPATH=. python -m backend.app.rag.ingest
+   ```
+6. **Start the server:**
+   ```bash
+   uvicorn backend.app.main:app --host 0.0.0.0 --port 8080 --reload
+   ```
+7. **Open in Chrome:** Navigate to `http://localhost:8080`, click **Connect**, then **Start Mic**.
+
+---
+
+## Cloud Run Deployment
+
+```bash
+cd shiftvoice
+chmod +x deploy.sh
+GOOGLE_CLOUD_PROJECT=YOUR_GCP_PROJECT_ID ./deploy.sh
+```
+
+`deploy.sh` builds from `Dockerfile` and deploys to Cloud Run with `--allow-unauthenticated`, `--session-affinity`, and `--timeout 3600` for persistent WebSocket audio streaming.
+
+---
+
+## Testing & Evaluation
+
+```bash
+cd shiftvoice
+
+# Run unit and integration tests (15/15 passing)
+.venv/bin/python -m pytest -v
+
+# Run 42-case evaluation harness & regenerate eval/report.md
+PYTHONPATH=. .venv/bin/python eval/run_eval.py
+
+# Mix synthetic plant noise at 0, 5, 10 dB SNR into a clean 16kHz WAV
+PYTHONPATH=. .venv/bin/python eval/mix_noise.py --clean path/to/clean.wav
+```
+
+Baseline offline evaluation (`shiftvoice/eval/report.md`): **37/42 (88.1%)** passed across knowledge, cross-language, slang resolution, handover capture, guarded actions, and unanswerable refusal categories (`p50 = 0.08 ms`, `p95 = 0.79 ms`).
+
+---
+
+## Demo Walkthrough
+
+1. **Outgoing Handover (Hinglish + Noise Filter ON):**
+   Toggle **Noise Filter: RNNOISE**, select `CAPTURE`, and say:
+   *"Line 3 ka conveyor motor garam ho raha tha, maine bolt tight kiya, 8 baje vibration dobara check karna."*
+   ShiftVoice asks which motor (`MTR-L3-014` vs `MTR-L3-015`), collects missing fields, proposes `log_handover`, reads back, and waits for verbal or UI confirmation.
+2. **Barge-In Interruption:**
+   Speak mid-sentence while the agent is replying; audio playback flushes immediately and the interruption counter increments.
+3. **Incoming Briefing (Tanglish):**
+   Switch listener language to **Tanglish** and click **Start Briefing** (or say *"briefing"*). ShiftVoice speaks up to 5 items safety-first with citations, including the bypassed `SEN-LBL-OPT` hidden-risk item (`handovers.jsonl#HND-201`).
+4. **Cross-Language Cited Q&A:**
+   Ask about a past motor overheating fault; ShiftVoice cites both `MTR-01.md#S1.2` and `tickets.jsonl#TKT-101`.
+5. **Knowledge Write-Back:**
+   Report a resolved fault, confirm `save_knowledge_entry`, and re-query to see the new entry retrieved immediately.
