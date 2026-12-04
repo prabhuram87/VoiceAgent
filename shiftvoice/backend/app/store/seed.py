@@ -26,6 +26,8 @@ def seed_database(db_path: Optional[Path] = None, force: bool = False) -> dict[s
             conn.execute("DELETE FROM equipment")
             conn.execute("DELETE FROM stock")
             conn.execute("DELETE FROM handovers")
+            conn.execute("DELETE FROM pending_actions")
+            conn.execute("DELETE FROM session_action_counts")
 
         eq_items = json.loads((DATA_DIR / "equipment.json").read_text(encoding="utf-8"))
         for item in eq_items:

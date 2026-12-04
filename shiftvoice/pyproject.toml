@@ -2,3 +2,6 @@
 pythonpath = ["."]
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+markers = [
+    "vertex_integration: marks tests requiring authenticated Vertex AI access and persisted Vertex embeddings",
+]

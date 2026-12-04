@@ -13,6 +13,7 @@ import numpy as np
 from backend.app.config import get_settings
 from backend.app.rag.glossary import GlossaryResolver
 from backend.app.rag.ingest import (
+    _local_hash_embed,
     build_index,
     embed_texts,
     embed_texts_with_info,
@@ -168,13 +169,23 @@ class LocalKnowledgeSearch:
         if len(self.meta) == 0:
             return []
         q_norm = normalize_query(query)
-        q_vec = embed_texts([q_norm], task_type="RETRIEVAL_QUERY")[0]
+        q_vecs, q_info = embed_texts_with_info([q_norm], task_type="RETRIEVAL_QUERY")
+        q_vec = q_vecs[0]
         if q_vec.shape[0] != self.vectors.shape[1]:
-            # Dimension mismatch (e.g., offline vs API); rebuild index cleanly
-            self._rebuild()
-            q_vec = embed_texts([q_norm], task_type="RETRIEVAL_QUERY")[0]
-
-        scores = self.vectors @ q_vec
+            if (
+                self.index_info.get("backend") in ("vertex_gemini_embedding", "gemini_api_embedding")
+                and q_info.get("backend") == "local_hash_fallback"
+            ):
+                # Do not clobber a persisted Vertex AI index when querying offline
+                temp_vecs = _local_hash_embed([item["text"] for item in self.meta])
+                scores = temp_vecs @ q_vec
+            else:
+                # Dimension mismatch (e.g., upgraded model); rebuild index cleanly
+                self._rebuild()
+                q_vec = embed_texts([q_norm], task_type="RETRIEVAL_QUERY")[0]
+                scores = self.vectors @ q_vec
+        else:
+            scores = self.vectors @ q_vec
         q_lower = query.lower()
         q_upper = q_norm.upper()
         wants_manual = any(hint in q_lower for hint in _MANUAL_HINTS)
@@ -215,6 +226,10 @@ class LocalKnowledgeSearch:
         source_handover_id: str,
     ) -> None:
         """Immediately index a newly resolved knowledge entry into search."""
+        entry_key = f"kb#{entry_id}"
+        if any(item.get("id") == entry_key for item in self.meta):
+            return
+
         text = (
             f"[{equipment_id}] Symptom: {symptom} | Cause: {cause} | "
             f"Fix: {fix} (from {source_handover_id})"

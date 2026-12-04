@@ -35,33 +35,45 @@ from backend.app.tools.save_knowledge_entry import save_knowledge_entry
 from backend.app.tools.search_knowledge import search_knowledge
 
 WRITE_EXECUTORS = {
-    "log_handover": lambda args: log_handover(args),
-    "create_work_order": lambda args: create_work_order(
+    "log_handover": lambda args, idempotency_key=None: log_handover(
+        args,
+        idempotency_key=idempotency_key,
+    ),
+    "create_work_order": lambda args, idempotency_key=None: create_work_order(
         equipment_id=args["equipment_id"],
         summary=args["summary"],
         priority=args["priority"],
         due=args["due"],
+        idempotency_key=idempotency_key,
     ),
-    "flag_safety_issue": lambda args: flag_safety_issue(
+    "flag_safety_issue": lambda args, idempotency_key=None: flag_safety_issue(
         equipment_id=args["equipment_id"],
         description=args["description"],
+        idempotency_key=idempotency_key,
     ),
-    "save_knowledge_entry": lambda args: save_knowledge_entry(
+    "save_knowledge_entry": lambda args, idempotency_key=None: save_knowledge_entry(
         equipment_id=args["equipment_id"],
         symptom=args["symptom"],
         cause=args["cause"],
         fix=args["fix"],
         source_handover_id=args.get("source_handover_id", "manual"),
+        idempotency_key=idempotency_key,
     ),
 }
 
 
-def execute_write_tool(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+def execute_write_tool(
+    tool_name: str,
+    args: dict[str, Any],
+    idempotency_key: Optional[str] = None,
+) -> dict[str, Any]:
     """Internal executor called ONLY by ActionGuard after valid confirmation."""
     fn = WRITE_EXECUTORS.get(tool_name)
     if fn is None:
         return {"error": f"Unknown write tool: {tool_name}"}
-    return fn(args)
+    effective_key = idempotency_key or args.get("_idempotency_key")
+    clean_args = {k: v for k, v in args.items() if k != "_idempotency_key"} if "_idempotency_key" in args else args
+    return fn(clean_args, effective_key)
 
 
 def get_live_tool_declarations() -> list[types.Tool]:
