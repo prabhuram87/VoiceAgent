@@ -17,13 +17,22 @@ logger = logging.getLogger("shiftvoice.glossary")
 DEFAULT_GLOSSARY_PATH = ROOT_DIR / "data" / "glossary.json"
 DEFAULT_EQUIPMENT_PATH = ROOT_DIR / "data" / "equipment.json"
 
+NEGATION_TOKENS: frozenset[str] = frozenset(
+    {"not", "no", "nahi", "nahin", "mat", "illa", "illai", "venda"}
+)
+_EQUIPMENT_ID_RE = re.compile(r"\b([A-Z]{2,4}-L\d+-\d+|INVALID-[A-Z0-9-]+)\b")
+
 
 def normalize_term(text: str) -> str:
-    """Normalize Hinglish/Tanglish/English term for resilient matching."""
+    """Normalize Hinglish/Tanglish/English term for resilient matching while preserving negations."""
     t = text.lower().strip()
     t = re.sub(r"[^a-z0-9\s-]", " ", t)
-    t = re.sub(r"\b(ka|ki|ke|ko|me|mein|la|le|lo)\b", " ", t)
-    # Common transliteration variants
+    # Strip common postpositions/particles, but NEVER strip negation tokens
+    t = re.sub(r"\b(ka|ki|ke|ko|me|mein|pe|par|se|la|le|lo|ah)\b", " ", t)
+    # Normalize common negation & transliteration variants
+    t = re.sub(r"\bnahin\b", "nahi", t)
+    t = re.sub(r"\billai\b", "illa", t)
+    t = re.sub(r"\bvala\b", "wala", t)
     t = t.replace("aa", "a").replace("ee", "i").replace("oo", "u")
     t = re.sub(r"\s+", " ", t).strip()
     return t
@@ -73,7 +82,7 @@ class GlossaryResolver:
         lowered = raw.lower()
         norm = normalize_term(raw)
 
-        # Direct ID match (e.g., MTR-L3-014)
+        # Direct ID match (e.g., MTR-L3-014) or embedded single known ID
         upper = raw.upper()
         if upper in self._equipment_map:
             eq = self._equipment_map[upper]
@@ -84,6 +93,28 @@ class GlossaryResolver:
                 "matched_term": upper,
                 "needs_confirmation": False,
             }
+
+        embedded_ids = list(dict.fromkeys(_EQUIPMENT_ID_RE.findall(upper)))
+        if embedded_ids:
+            known_ids = [eid for eid in embedded_ids if eid in self._equipment_map]
+            unknown_ids = [eid for eid in embedded_ids if eid not in self._equipment_map]
+            if len(known_ids) == 1 and not unknown_ids:
+                eq = self._equipment_map[known_ids[0]]
+                return {
+                    "equipment_id": eq["id"],
+                    "confidence": 1.0,
+                    "candidates": [self._build_candidates([eq["id"]])[0]],
+                    "matched_term": eq["id"],
+                    "needs_confirmation": False,
+                }
+            if unknown_ids and not known_ids:
+                return {
+                    "equipment_id": None,
+                    "confidence": 0.0,
+                    "candidates": [],
+                    "matched_term": None,
+                    "needs_confirmation": True,
+                }
 
         # 1. Exact match
         for entry in self._entries:

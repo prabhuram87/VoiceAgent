@@ -43,6 +43,12 @@ class Settings(BaseSettings):
     db_path: str = "data/shiftvoice.db"
     embeddings_path: str = "data/embeddings.npz"
 
+    cmms_mode: str = "sandbox"
+    cmms_base_url: str = ""
+    cmms_api_key: str = ""
+    cmms_timeout_seconds: float = 5.0
+    cmms_max_retries: int = 3
+
     price_text_in_per_1m: float = 0.15
     price_text_out_per_1m: float = 0.60
     price_audio_in_per_1m: float = 1.00

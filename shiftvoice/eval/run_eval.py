@@ -632,10 +632,19 @@ async def _run_live_confirmation_case(
         tools=get_live_tool_declarations(),
     )
     async with client.aio.live.connect(model=model, config=cfg) as session:
+        prev_phase = flow.phase
         t1 = await asyncio.wait_for(
             _send_live_user_turn(session, f"live-eval-{case_id}", propose_prompt, flow),
             timeout=timeout_s,
         )
+        if flow.phase != prev_phase:
+            await session.send_client_content(
+                turns=types.Content(
+                    role="user",
+                    parts=[types.Part.from_text(text=f"[Phase Update]\n{flow.build_system_instruction()}")],
+                ),
+                turn_complete=False,
+            )
         t2 = await asyncio.wait_for(
             _send_live_user_turn(session, f"live-eval-{case_id}", followup_prompt, flow),
             timeout=timeout_s,

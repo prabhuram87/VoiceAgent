@@ -26,9 +26,12 @@
    - Enforces `propose_action` -> spoken read-back -> `confirm_action` with 120s TTL, SHA-256 argument hash verification, input validation, per-session rate limiting, and SQLite `audit_log`.
    - Persists a durable action lifecycle (`PENDING -> PROCESSING -> COMPLETED / FAILED / CANCELLED / EXPIRED`) in SQLite `pending_actions` using `BEGIN IMMEDIATE` atomic lease claims (`action_lease_seconds=30`), deterministic `idempotency_key` business writes, and `reconcile_stale_actions()` / `recover_failed_action()` for crash recovery.
    - **Guarantee & Limitation:** Provides atomic single-winner lease claims and idempotent SQLite business writes on reconciliation, rather than distributed 2PC exactly-once guarantees across external systems.
-5. **Noise Handling & Live Metrics:**
-   - Pluggable server-side noise suppressor (`off | rnnoise | deepfilter`) with per-chunk latency tracking.
-   - Real-time footer metrics and `GET /api/metrics` (turn latency p50/p95, noise overhead, interruptions, token usage, configurable cost).
+5. **Noise Handling, Normalization & Live Metrics:**
+   - Domain-aware ASR transcript normalizer (`asr_normalizer.py`) for equipment IDs, alarm codes, SKUs, and Hinglish/Tanglish phonetics while preserving `raw_text`, negations, and safety-critical terms.
+   - Pluggable server-side noise suppressor (`off | spectral-gate`) with per-chunk latency tracking.
+   - Real-time telemetry and `GET /api/metrics` (turn latency p50/p95, tool/retrieval latencies, transcript corrections, CMMS sync status, interruptions, token usage, configurable cost).
+6. **CMMS / ERP Outbox Adapter (`cmms/`):**
+   - Optional `SandboxCMMSProvider` (default) and `RestCMMSProvider` (`httpx`) backed by a durable SQLite `cmms_outbox` (`LOCAL_COMMITTED -> SYNC_PENDING -> SYNCING -> SYNCED / RETRY_PENDING / FAILED_REQUIRES_REVIEW`) invoked only after `ActionGuard` confirmation.
 
 ---
 

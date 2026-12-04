@@ -21,6 +21,7 @@ from google.adk.runners import InMemoryRunner
 from google.adk.tools import FunctionTool
 from google.genai import types
 
+from backend.app.cmms import ENTITY_WORK_ORDER, FAILED_REQUIRES_REVIEW, enqueue_and_sync
 from backend.app.config import get_settings
 from backend.app.flow import FlowStateMachine, Phase
 from backend.app.guard import get_action_guard
@@ -225,6 +226,42 @@ async def dispatch_tool_call(
             user_confirmed=user_confirmed,
             executor=execute_write_tool,
         )
+        if res.get("executed") and res.get("tool") == "create_work_order":
+            settings = get_settings()
+            if settings.cmms_mode != "disabled":
+                wo_result = res.get("result") or {}
+                wo_id = wo_result.get("wo_id")
+                if wo_id:
+                    action_info = guard.get_action_status(pending_id) or {}
+                    wo_args = dict(action_info.get("args") or {})
+                    wo_payload = {"wo_id": wo_id, **wo_args}
+                    try:
+                        outbox_res = enqueue_and_sync(
+                            entity_type=ENTITY_WORK_ORDER,
+                            local_id=str(wo_id),
+                            payload=wo_payload,
+                            idempotency_key=f"cmms-wo-{wo_id}",
+                            correlation_id=pending_id,
+                            session_id=session_id,
+                        )
+                        cmms_sync = {
+                            "outbox_id": outbox_res.get("outbox_id"),
+                            "status": outbox_res.get("status"),
+                            "provider_mode": outbox_res.get("provider_mode"),
+                            "external_id": outbox_res.get("external_id"),
+                            "error": outbox_res.get("last_error"),
+                        }
+                    except Exception as exc:
+                        cmms_sync = {
+                            "outbox_id": None,
+                            "status": FAILED_REQUIRES_REVIEW,
+                            "provider_mode": settings.cmms_mode,
+                            "external_id": None,
+                            "error": f"CMMS sync error ({type(exc).__name__}).",
+                        }
+                    res["cmms_sync"] = cmms_sync
+                    if isinstance(res.get("result"), dict):
+                        res["result"]["cmms_sync"] = cmms_sync
         if metrics:
             if res.get("executed"):
                 metrics.record_confirmation()

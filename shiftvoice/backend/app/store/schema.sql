@@ -92,3 +92,36 @@ CREATE TABLE IF NOT EXISTS session_action_counts (
     session_id TEXT PRIMARY KEY,
     action_count INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS cmms_outbox (
+    outbox_id TEXT PRIMARY KEY,
+    entity_type TEXT NOT NULL,
+    local_id TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    correlation_id TEXT NOT NULL,
+    provider_mode TEXT NOT NULL,
+    status TEXT NOT NULL,
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    max_retries INTEGER NOT NULL DEFAULT 3,
+    next_retry_at REAL,
+    external_id TEXT,
+    last_error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    synced_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_cmms_outbox_status_retry
+    ON cmms_outbox (status, next_retry_at);
+
+CREATE TABLE IF NOT EXISTS cmms_sandbox_mirror (
+    external_id TEXT PRIMARY KEY,
+    entity_type TEXT NOT NULL,
+    local_id TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    correlation_id TEXT NOT NULL,
+    provider TEXT NOT NULL DEFAULT 'sandbox',
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
