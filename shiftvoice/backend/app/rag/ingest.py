@@ -7,6 +7,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -17,6 +18,12 @@ from backend.app.config import ROOT_DIR, get_settings
 logger = logging.getLogger("shiftvoice.rag.ingest")
 
 DATA_DIR = ROOT_DIR / "data"
+EMBED_BATCH_SIZE = 100
+
+
+def info_path_for(embeddings_path: Path) -> Path:
+    """Return the index metadata file path paired with an embeddings .npz file."""
+    return embeddings_path.with_name(f"{embeddings_path.stem}_info.json")
 
 
 @dataclass
@@ -48,19 +55,28 @@ def _local_hash_embed(texts: list[str], dim: int = 256) -> np.ndarray:
     return vecs
 
 
-def embed_texts(texts: list[str]) -> np.ndarray:
-    """Embed texts using Vertex AI / Gemini embedding model, with offline fallback."""
-    if not texts:
-        return np.zeros((0, 256), dtype=np.float32)
-
+def embed_texts_with_info(
+    texts: list[str],
+    task_type: str = "RETRIEVAL_DOCUMENT",
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Embed texts using Vertex AI / Gemini embedding model and return vectors + index metadata."""
     settings = get_settings()
     use_api = bool(
         (settings.google_genai_use_vertexai and settings.google_cloud_project)
         or settings.gemini_api_key
     )
+    if not texts:
+        dim = 3072 if use_api else 256
+        return np.zeros((0, dim), dtype=np.float32), {
+            "model_id": settings.embedding_model if use_api else "local_hash_256",
+            "dimensions": dim,
+            "backend": "vertex_gemini_embedding" if use_api else "local_hash_fallback",
+        }
+
     if use_api:
         try:
             from google import genai
+            from google.genai import types
 
             client = (
                 genai.Client(
@@ -71,18 +87,53 @@ def embed_texts(texts: list[str]) -> np.ndarray:
                 if settings.google_genai_use_vertexai
                 else genai.Client(api_key=settings.gemini_api_key)
             )
-            res = client.models.embed_content(
-                model=settings.embedding_model,
-                contents=texts,
-            )
-            arr = np.array([e.values for e in res.embeddings], dtype=np.float32)
+            all_vecs: list[list[float]] = []
+            for start in range(0, len(texts), EMBED_BATCH_SIZE):
+                batch = texts[start : start + EMBED_BATCH_SIZE]
+                res = client.models.embed_content(
+                    model=settings.embedding_model,
+                    contents=batch,
+                    config=types.EmbedContentConfig(task_type=task_type),
+                )
+                all_vecs.extend(e.values for e in res.embeddings)
+            arr = np.array(all_vecs, dtype=np.float32)
             norms = np.linalg.norm(arr, axis=1, keepdims=True)
             norms[norms == 0] = 1.0
-            return arr / norms
+            backend = (
+                "vertex_gemini_embedding"
+                if settings.google_genai_use_vertexai
+                else "gemini_api_embedding"
+            )
+            return arr / norms, {
+                "model_id": settings.embedding_model,
+                "dimensions": int(arr.shape[1]),
+                "backend": backend,
+            }
         except Exception as exc:
+            if settings.require_vertex_embeddings:
+                raise RuntimeError(
+                    f"Vertex AI embeddings required (REQUIRE_VERTEX_EMBEDDINGS=true), "
+                    f"but embedding API call failed: {exc}"
+                ) from exc
             logger.warning("Embedding API unavailable (%s); using local fallback embedder.", exc)
+    elif settings.require_vertex_embeddings:
+        raise RuntimeError(
+            "Vertex AI embeddings required (REQUIRE_VERTEX_EMBEDDINGS=true), "
+            "but Google Cloud project / Gemini API key is not configured."
+        )
 
-    return _local_hash_embed(texts)
+    vecs = _local_hash_embed(texts)
+    return vecs, {
+        "model_id": "local_hash_256",
+        "dimensions": int(vecs.shape[1]),
+        "backend": "local_hash_fallback",
+    }
+
+
+def embed_texts(texts: list[str], task_type: str = "RETRIEVAL_DOCUMENT") -> np.ndarray:
+    """Embed texts using Vertex AI / Gemini embedding model, with optional offline fallback."""
+    vecs, _ = embed_texts_with_info(texts, task_type=task_type)
+    return vecs
 
 
 def load_all_chunks(data_dir: Optional[Path] = None) -> list[KnowledgeChunk]:
@@ -95,6 +146,10 @@ def load_all_chunks(data_dir: Optional[Path] = None) -> list[KnowledgeChunk]:
     if manuals_dir.exists():
         for md_file in sorted(manuals_dir.glob("*.md")):
             content = md_file.read_text(encoding="utf-8")
+            title_match = re.search(r"(?m)^#\s+(.+)$", content)
+            doc_title = title_match.group(1).strip() if title_match else md_file.stem
+            eq_ids = sorted(set(re.findall(r"\b[A-Z]{2,4}-L\d+-\d+\b", content)))
+            prefix = f"[{doc_title}" + (f" | {', '.join(eq_ids)}" if eq_ids else "") + "]"
             sections = re.split(r"(?m)^##\s+", content)
             for sec in sections:
                 sec = sec.strip()
@@ -109,7 +164,7 @@ def load_all_chunks(data_dir: Optional[Path] = None) -> list[KnowledgeChunk]:
                         id=f"{md_file.stem}#{sec_id}",
                         source=md_file.name,
                         section=sec_id,
-                        text=f"{header}: {body}",
+                        text=f"{prefix} {header}: {body}",
                         lang="en",
                     )
                 )
@@ -155,22 +210,33 @@ def build_index(
     data_dir: Optional[Path] = None,
     embeddings_path: Optional[Path] = None,
 ) -> tuple[list[dict[str, Any]], np.ndarray]:
-    """Build and persist the vector index."""
+    """Build and persist the vector index and its metadata."""
     settings = get_settings()
     emb_path = embeddings_path or settings.resolve_path(settings.embeddings_path)
     emb_path.parent.mkdir(parents=True, exist_ok=True)
     meta_path = emb_path.with_suffix(".json")
+    info_path = info_path_for(emb_path)
 
     chunks = load_all_chunks(data_dir)
     texts = [c.text for c in chunks]
-    vectors = embed_texts(texts)
+    vectors, info = embed_texts_with_info(texts, task_type="RETRIEVAL_DOCUMENT")
     meta = [
         {"id": c.id, "source": c.source, "section": c.section, "text": c.text, "lang": c.lang}
         for c in chunks
     ]
+    info["generated_at"] = datetime.now(timezone.utc).isoformat()
+    info["chunk_count"] = len(meta)
     np.savez_compressed(str(emb_path), vectors=vectors)
     meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
-    logger.info("Indexed %d knowledge chunks to %s", len(meta), emb_path)
+    info_path.write_text(json.dumps(info, indent=2, ensure_ascii=False), encoding="utf-8")
+    logger.info(
+        "Indexed %d knowledge chunks to %s (backend=%s, model=%s, dim=%s)",
+        len(meta),
+        emb_path,
+        info["backend"],
+        info["model_id"],
+        info["dimensions"],
+    )
     return meta, vectors
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import uuid
 from contextlib import asynccontextmanager
 from typing import Any, Optional
 
@@ -12,12 +13,12 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from backend.app.audio.noise import make_noise_filter
+from backend.app.audio.noise import get_noise_backend_name, make_noise_filter
 from backend.app.config import ROOT_DIR, get_settings
 from backend.app.flow import FlowStateMachine, Phase
 from backend.app.guard import get_action_guard
 from backend.app.live_session import LiveSessionManager
-from backend.app.metrics import get_metrics
+from backend.app.metrics import get_aggregate_metrics, get_session_metrics
 from backend.app.store.db import log_audit
 from backend.app.store.seed import seed_database
 from backend.app.tools.lookup_equipment import get_glossary_resolver
@@ -86,13 +87,18 @@ async def health() -> JSONResponse:
             "service": "shiftvoice",
             "live_model": settings.live_model,
             "noise_filter": settings.noise_filter,
+            "noise_backend": get_noise_backend_name(
+                settings.noise_filter, sample_rate=settings.input_sample_rate
+            ),
         }
     )
 
 
 @app.get("/api/metrics")
-async def api_metrics() -> JSONResponse:
-    return JSONResponse(get_metrics().snapshot())
+async def api_metrics(session_id: Optional[str] = Query(default=None)) -> JSONResponse:
+    if session_id:
+        return JSONResponse({"session_id": session_id, **get_session_metrics(session_id).snapshot()})
+    return JSONResponse(get_aggregate_metrics())
 
 
 @app.post("/api/phase")
@@ -102,7 +108,9 @@ async def api_phase(req: PhaseRequest) -> JSONResponse:
     except ValueError:
         raise HTTPException(status_code=400, detail=f"Invalid phase: {req.phase}")
 
-    if req.session_id and req.session_id in _active_sessions:
+    if req.session_id:
+        if req.session_id not in _active_sessions:
+            raise HTTPException(status_code=404, detail=f"Session '{req.session_id}' not found.")
         mgr, flow = _active_sessions[req.session_id]
         flow.transition(target, force=True)
         if req.listener_lang:
@@ -111,25 +119,23 @@ async def api_phase(req: PhaseRequest) -> JSONResponse:
         await mgr.send_json({"type": "phase_changed", "phase": flow.phase.value})
         return JSONResponse({"phase": flow.phase.value, "session_id": req.session_id})
 
-    for sid, (mgr, flow) in list(_active_sessions.items()):
-        flow.transition(target, force=True)
-        if req.listener_lang:
-            flow.listener_lang = req.listener_lang
-        await mgr.update_system_instruction(flow.build_system_instruction())
-        await mgr.send_json({"type": "phase_changed", "phase": flow.phase.value})
+    if _active_sessions:
+        raise HTTPException(
+            status_code=400,
+            detail="session_id is required when active sessions exist.",
+        )
 
     _default_flow.transition(target, force=True)
+    if req.listener_lang:
+        _default_flow.listener_lang = req.listener_lang
     return JSONResponse({"phase": _default_flow.phase.value})
 
 
 @app.post("/api/confirm")
 async def api_confirm(req: ConfirmRequest) -> JSONResponse:
     guard = get_action_guard()
-    metrics = get_metrics()
-    sid = req.session_id
-    if not sid:
-        pending = guard._pending.get(req.pending_id)
-        sid = pending.session_id if pending else "default"
+    sid = req.session_id or guard.get_pending_session_id(req.pending_id) or "default"
+    metrics = get_session_metrics(sid)
 
     res = guard.confirm_action(
         session_id=sid,
@@ -142,11 +148,27 @@ async def api_confirm(req: ConfirmRequest) -> JSONResponse:
     else:
         metrics.record_rejection()
 
-    if sid in _active_sessions:
+    if (res.get("executed") or res.get("cancelled")) and sid in _active_sessions:
         mgr, flow = _active_sessions[sid]
         flow.transition(Phase.QUERY, force=True)
         await mgr.update_system_instruction(flow.build_system_instruction())
         await mgr.send_json({"type": "phase_changed", "phase": flow.phase.value})
+        try:
+            if res.get("executed"):
+                sync_note = (
+                    f"[System notice: User confirmed action {req.pending_id} "
+                    f"({res.get('tool')}) in the UI. Execution result: {res.get('result')}. "
+                    f"Briefly acknowledge this to the user and continue.]"
+                )
+            else:
+                sync_note = (
+                    f"[System notice: User cancelled pending action {req.pending_id} in the UI. "
+                    f"Do not execute it. Briefly acknowledge cancellation.]"
+                )
+            await mgr.inject_text_turn(sync_note)
+        except Exception as exc:
+            logger.warning("Failed to synchronize Live session %s on UI confirm: %s", sid, exc)
+
     return JSONResponse(res)
 
 
@@ -169,8 +191,9 @@ async def ws_voice(
     ptt: bool = Query(default=False),
 ) -> None:
     await websocket.accept()
+    session_id = f"sess-{uuid.uuid4().hex[:8]}"
     flow = FlowStateMachine(initial_phase=_default_flow.phase, listener_lang=lang)
-    metrics = get_metrics()
+    metrics = get_session_metrics(session_id)
     noise_fn = make_noise_filter(
         mode=settings.noise_filter,
         sample_rate=settings.input_sample_rate,
@@ -179,10 +202,9 @@ async def ws_voice(
     mgr: Optional[LiveSessionManager] = None
 
     async def tool_exec(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
-        sid = mgr.session_id if mgr else "unknown"
         prev_phase = flow.phase
         result = await dispatch_tool_call(
-            session_id=sid,
+            session_id=session_id,
             tool_name=tool_name,
             args=args,
             metrics=metrics,
@@ -195,6 +217,7 @@ async def ws_voice(
 
     mgr = LiveSessionManager(
         websocket=websocket,
+        session_id=session_id,
         system_instruction=flow.build_system_instruction(),
         tools=get_live_tool_declarations(),
         tool_executor=tool_exec,

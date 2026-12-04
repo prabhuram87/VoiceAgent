@@ -9,11 +9,18 @@
   let micActive = false;
   let pttMode = false;
   let noiseMode = "off";
-  const noiseModes = ["off", "rnnoise", "deepfilter"];
+  let serverNoiseBackend = "spectral-gate";
+  let currentSessionId = null;
+  let userInitiatedDisconnect = false;
+  let preserveMicOnClose = false;
+  let reconnectAttempts = 0;
+  let reconnectTimer = null;
+  const MAX_RECONNECT_DELAY_MS = 16000;
 
   // Audio playback queue & instant flush tracking
   let nextPlayTime = 0;
   let activeSources = [];
+  let lastFlushLatencyMs = null;
 
   // DOM elements
   const $ = (id) => document.getElementById(id);
@@ -85,8 +92,10 @@
     if (audioCtx) {
       nextPlayTime = audioCtx.currentTime;
     }
-    const flushMs = (performance.now() - startFlush).toFixed(2);
+    const flushMs = Number((performance.now() - startFlush).toFixed(2));
+    lastFlushLatencyMs = flushMs;
     console.debug(`Audio playback flushed in ${flushMs} ms`);
+    return flushMs;
   }
 
   function playPcm24k(arrayBuffer) {
@@ -143,6 +152,8 @@
     }
   }
 
+  const SEVERITY_ORDER = { critical: 0, high: 1, medium: 2, low: 3 };
+
   function renderBriefing(items) {
     const el = $("briefing-list");
     el.innerHTML = "";
@@ -150,11 +161,73 @@
       el.innerHTML = '<div class="item-box">No open briefing items.</div>';
       return;
     }
-    for (const item of items) {
+    const sorted = [...items].sort((a, b) => {
+      const sa = SEVERITY_ORDER[String(a.severity || "").toLowerCase()] ?? 99;
+      const sb = SEVERITY_ORDER[String(b.severity || "").toLowerCase()] ?? 99;
+      return sa - sb;
+    });
+    for (const item of sorted) {
+      const sev = String(item.severity || "info").toLowerCase();
       const box = document.createElement("div");
-      box.className = `item-box ${item.severity === "critical" || item.severity === "high" ? "critical" : ""}`;
-      box.textContent = `[${(item.severity || "info").toUpperCase()}] ${item.equipment_id}: ${item.summary} (${item.source || "handover"})`;
+      box.className = `item-box ${sev === "critical" || sev === "high" ? "critical" : ""}`;
+      box.textContent = `[${sev.toUpperCase()}] ${item.equipment_id}: ${item.summary} (${item.source || "handover"})`;
       el.appendChild(box);
+    }
+  }
+
+  function updateHandoverFields(d) {
+    if (!d || typeof d !== "object") return;
+    $("h-equipment").textContent = d.equipment_id || "—";
+    $("h-issue").textContent = d.issue || "—";
+    $("h-action").textContent = d.action_taken || "—";
+    $("h-risk").textContent = d.open_risk || "—";
+    $("h-due").textContent = d.follow_up_due || "—";
+    $("h-owner").textContent = d.owner || "—";
+  }
+
+  function extractHandoverDraft(res) {
+    if (!res || typeof res !== "object") return null;
+    return res.result?.handover_draft || res.handover_draft || null;
+  }
+
+  function updateNoiseButtonUI() {
+    if (noiseMode === "off") {
+      noiseBtn.textContent = "Noise Filter: OFF";
+    } else {
+      noiseBtn.textContent = `Noise Filter: ON (${serverNoiseBackend || "spectral-gate"})`;
+    }
+  }
+
+  async function syncNoiseFromHealth() {
+    try {
+      const res = await fetch("/health");
+      if (!res.ok) return;
+      const data = await res.json();
+      const filter = String(data.noise_filter || "off").toLowerCase();
+      const backend = String(
+        data.noise_backend || (filter === "off" ? "off" : "spectral-gate")
+      ).toLowerCase();
+      if (backend !== "off") {
+        serverNoiseBackend = backend;
+      }
+      noiseMode = filter === "off" ? "off" : serverNoiseBackend;
+      updateNoiseButtonUI();
+    } catch (_) {}
+  }
+
+  async function setPhase(phase) {
+    const res = await fetch("/api/phase", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        phase,
+        session_id: currentSessionId,
+        listener_lang: langSelect.value,
+      }),
+    });
+    if (res.ok) {
+      phasePill.textContent = phase;
+      phaseSelect.value = phase;
     }
   }
 
@@ -181,19 +254,36 @@
   function handleServerJson(msg) {
     switch (msg.type) {
       case "session_ready":
-      case "live_connected":
+        if (msg.session_id) currentSessionId = msg.session_id;
         connStatus.textContent = "Connected";
         connStatus.className = "pill connected";
         micBtn.disabled = false;
-        if (msg.type === "live_connected" && ws && ws.readyState === WebSocket.OPEN) {
+        syncNoiseFromHealth();
+        break;
+      case "live_connected":
+        if (msg.session_id) currentSessionId = msg.session_id;
+        connStatus.textContent = "Connected";
+        connStatus.className = "pill connected";
+        micBtn.disabled = false;
+        if (ws && ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({ type: "set_noise_filter", mode: noiseMode }));
         }
         break;
-      case "interrupted":
-        flushAudioPlayback();
+      case "noise_filter":
+        if (msg.backend && msg.backend !== "off") {
+          serverNoiseBackend = String(msg.backend).toLowerCase();
+        }
+        noiseMode = String(msg.mode || "off").toLowerCase();
+        updateNoiseButtonUI();
+        break;
+      case "interrupted": {
+        const flushMs = flushAudioPlayback();
+        const flushEl = $("m-flush");
+        if (flushEl) flushEl.textContent = `${flushMs} ms`;
         finalizeTranscript("agent");
         refreshMetrics();
         break;
+      }
       case "transcript":
         appendTranscript(msg.speaker, msg.text);
         if (msg.finished) finalizeTranscript(msg.speaker);
@@ -227,18 +317,16 @@
           currentPendingId = msg.result.pending_id;
           confirmText.textContent = msg.result.readback;
           confirmCard.style.display = "flex";
+          if (msg.args && msg.args.tool === "log_handover" && msg.args.args) {
+            updateHandoverFields(msg.args.args.record || msg.args.args);
+          }
         } else if (msg.tool === "confirm_action") {
           confirmCard.style.display = "none";
           currentPendingId = null;
         }
-        if (msg.result && msg.result.handover_draft) {
-          const d = msg.result.handover_draft;
-          $("h-equipment").textContent = d.equipment_id || "—";
-          $("h-issue").textContent = d.issue || "—";
-          $("h-action").textContent = d.action_taken || "—";
-          $("h-risk").textContent = d.open_risk || "—";
-          $("h-due").textContent = d.follow_up_due || "—";
-          $("h-owner").textContent = d.owner || "—";
+        const draft = extractHandoverDraft(msg.result);
+        if (draft) {
+          updateHandoverFields(draft);
         }
         refreshMetrics();
         break;
@@ -248,25 +336,46 @@
     }
   }
 
-  function connectWs() {
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.close();
+  function openWs() {
+    if (ws && (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN)) {
       return;
     }
+    userInitiatedDisconnect = false;
     const proto = location.protocol === "https:" ? "wss" : "ws";
     const lang = langSelect.value;
     ws = new WebSocket(`${proto}://${location.host}/ws/voice?lang=${encodeURIComponent(lang)}&ptt=${pttMode}`);
     ws.binaryType = "arraybuffer";
     ws.onopen = () => {
+      reconnectAttempts = 0;
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
       connectBtn.textContent = "Disconnect";
       connStatus.textContent = "Connecting Live...";
     };
     ws.onclose = () => {
+      currentSessionId = null;
       connectBtn.textContent = "Connect";
       connStatus.textContent = "Disconnected";
       connStatus.className = "pill disconnected";
       micBtn.disabled = true;
-      stopMic();
+      if (!preserveMicOnClose) {
+        stopMic();
+      }
+      preserveMicOnClose = false;
+
+      const shouldReconnect = !userInitiatedDisconnect;
+      userInitiatedDisconnect = false;
+      if (shouldReconnect) {
+        const delay = Math.min(1000 * Math.pow(2, reconnectAttempts), MAX_RECONNECT_DELAY_MS);
+        reconnectAttempts += 1;
+        connStatus.textContent = `Reconnecting in ${Math.round(delay / 1000)}s...`;
+        reconnectTimer = setTimeout(() => {
+          reconnectTimer = null;
+          openWs();
+        }, delay);
+      }
     };
     ws.onmessage = (ev) => {
       if (typeof ev.data === "string") {
@@ -275,6 +384,24 @@
         playPcm24k(ev.data);
       }
     };
+  }
+
+  function connectWs() {
+    if (ws && (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN)) {
+      userInitiatedDisconnect = true;
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      ws.close();
+      return;
+    }
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    reconnectAttempts = 0;
+    openWs();
   }
 
   async function startMic() {
@@ -320,42 +447,54 @@
     pttMode = !pttMode;
     micModeBtn.textContent = pttMode ? "Mic: Push-to-Talk" : "Mic: Open";
     pttBtn.style.display = pttMode ? "inline-block" : "none";
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      // Reconnect so Live session updates automatic_activity_detection.disabled
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+      // Reconnect so Live session updates automatic_activity_detection.disabled without killing mic
+      preserveMicOnClose = true;
+      userInitiatedDisconnect = true;
       ws.close();
-      setTimeout(connectWs, 150);
+      setTimeout(openWs, 150);
     }
   };
 
-  pttBtn.onpointerdown = () => {
+  function startPtt() {
+    if (pttBtn.classList.contains("ptt-active")) return;
     pttBtn.classList.add("ptt-active");
     if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "ptt_start" }));
-  };
-  pttBtn.onpointerup = () => {
+  }
+
+  function endPtt() {
+    if (!pttBtn.classList.contains("ptt-active")) return;
     pttBtn.classList.remove("ptt-active");
     if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "ptt_end" }));
+  }
+
+  pttBtn.onpointerdown = (e) => {
+    if (e && e.preventDefault) e.preventDefault();
+    startPtt();
   };
+  pttBtn.onpointerup = endPtt;
+  pttBtn.onpointercancel = endPtt;
+  pttBtn.onpointerleave = endPtt;
 
   noiseBtn.onclick = () => {
-    const idx = (noiseModes.indexOf(noiseMode) + 1) % noiseModes.length;
-    noiseMode = noiseModes[idx];
-    noiseBtn.textContent = `Noise Filter: ${noiseMode.toUpperCase()}`;
+    noiseMode = noiseMode === "off" ? (serverNoiseBackend || "spectral-gate") : "off";
+    updateNoiseButtonUI();
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ type: "set_noise_filter", mode: noiseMode }));
     }
   };
 
   phaseSelect.onchange = async () => {
-    const phase = phaseSelect.value;
-    await fetch("/api/phase", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ phase }),
-    });
-    phasePill.textContent = phase;
+    await setPhase(phaseSelect.value);
   };
 
-  briefingBtn.onclick = () => {
+  langSelect.onchange = async () => {
+    const activePhase = phaseSelect.value || phasePill.textContent || "IDLE";
+    await setPhase(activePhase);
+  };
+
+  briefingBtn.onclick = async () => {
+    await setPhase("BRIEF");
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ type: "text_input", text: "Please give me the shift briefing for Line 3." }));
     }
@@ -375,13 +514,22 @@
 
   confirmYesBtn.onclick = async () => {
     if (!currentPendingId) return;
+    const pendingId = currentPendingId;
     const res = await fetch("/api/confirm", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ pending_id: currentPendingId, user_confirmed: true }),
+      body: JSON.stringify({
+        pending_id: pendingId,
+        user_confirmed: true,
+        session_id: currentSessionId,
+      }),
     });
     const data = await res.json();
-    addActionLog("confirm_action(UI)", { pending_id: currentPendingId, user_confirmed: true }, data);
+    addActionLog("confirm_action(UI)", { pending_id: pendingId, user_confirmed: true }, data);
+    const draft = extractHandoverDraft(data);
+    if (draft) {
+      updateHandoverFields(draft);
+    }
     confirmCard.style.display = "none";
     currentPendingId = null;
     refreshMetrics();
@@ -389,17 +537,23 @@
 
   confirmNoBtn.onclick = async () => {
     if (!currentPendingId) return;
+    const pendingId = currentPendingId;
     const res = await fetch("/api/confirm", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ pending_id: currentPendingId, user_confirmed: false }),
+      body: JSON.stringify({
+        pending_id: pendingId,
+        user_confirmed: false,
+        session_id: currentSessionId,
+      }),
     });
     const data = await res.json();
-    addActionLog("confirm_action(UI)", { pending_id: currentPendingId, user_confirmed: false }, data);
+    addActionLog("confirm_action(UI)", { pending_id: pendingId, user_confirmed: false }, data);
     confirmCard.style.display = "none";
     currentPendingId = null;
     refreshMetrics();
   };
 
+  syncNoiseFromHealth();
   setInterval(refreshMetrics, 5000);
 })();

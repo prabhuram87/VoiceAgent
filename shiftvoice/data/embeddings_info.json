@@ -1,0 +1,7 @@
+{
+  "model_id": "gemini-embedding-001",
+  "dimensions": 3072,
+  "backend": "vertex_gemini_embedding",
+  "generated_at": "2026-12-04T10:02:08.719250+00:00",
+  "chunk_count": 50
+}
