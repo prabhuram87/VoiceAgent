@@ -93,6 +93,13 @@ button.ptt-active { background: #d97706; border-color: #fbbf24; }
   .grid { grid-template-columns: 1fr; }
 }
 
+@media (max-width: 640px) {
+  .topbar { padding: 10px 12px; gap: 8px; }
+  .controls { width: 100%; }
+  .controls > * { flex: 1 1 auto; }
+  .kv-list { grid-template-columns: 100px 1fr; }
+}
+
 .col {
   display: flex;
   flex-direction: column;

@@ -12,7 +12,7 @@
       <span>ShiftVoice</span>
       <span id="phase-pill" class="pill phase">IDLE</span>
       <span id="lang-badge" class="pill">Lang: auto</span>
-      <span id="conn-status" class="pill disconnected">Disconnected</span>
+      <span id="conn-status" class="pill disconnected" aria-live="polite">Disconnected</span>
     </div>
 
     <div class="controls">
@@ -45,9 +45,9 @@
     <section class="col">
       <div class="card" style="flex:1;">
         <h2>Live Transcript</h2>
-        <div id="transcript-list" class="transcript-list"></div>
+        <div id="transcript-list" class="transcript-list" aria-live="polite" aria-label="Live transcript"></div>
         <div class="text-bar">
-          <input id="text-input" type="text" placeholder="Type fallback message (Hinglish / Tanglish / English)..." />
+          <input id="text-input" type="text" aria-label="Text fallback message" placeholder="Type fallback message (Hinglish / Tanglish / English)..." />
           <button id="send-text-btn" type="button">Send</button>
         </div>
       </div>
@@ -71,8 +71,8 @@
         </div>
       </div>
 
-      <div id="confirm-card" class="card confirm-card" style="display:none;">
-        <h2>Action Confirmation Required</h2>
+      <div id="confirm-card" class="card confirm-card" style="display:none;" role="alertdialog" aria-labelledby="confirm-heading">
+        <h2 id="confirm-heading">Action Confirmation Required</h2>
         <div id="confirm-text"></div>
         <div class="confirm-actions">
           <button id="confirm-yes-btn" class="success" type="button">YES — Confirm</button>

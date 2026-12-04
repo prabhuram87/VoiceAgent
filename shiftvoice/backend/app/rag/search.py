@@ -13,11 +13,14 @@ import numpy as np
 from backend.app.config import get_settings
 from backend.app.rag.glossary import GlossaryResolver
 from backend.app.rag.ingest import (
+    _build_index_unlocked,
     _local_hash_embed,
     build_index,
     embed_texts,
     embed_texts_with_info,
+    index_file_lock,
     info_path_for,
+    save_index_atomic,
 )
 
 logger = logging.getLogger("shiftvoice.rag.search")
@@ -142,24 +145,36 @@ class LocalKnowledgeSearch:
                 return False
         return True
 
+    def _load_from_disk_unlocked(self) -> Optional[tuple[np.ndarray, list[dict[str, Any]], dict[str, Any]]]:
+        if not (self.emb_path.exists() and self.meta_path.exists() and self.info_path.exists()):
+            return None
+        with np.load(str(self.emb_path)) as data:
+            vectors = data["vectors"]
+        meta = json.loads(self.meta_path.read_text(encoding="utf-8"))
+        info = json.loads(self.info_path.read_text(encoding="utf-8"))
+        return vectors, meta, info
+
     def _load_or_build(self) -> None:
         if self.emb_path.exists() and self.meta_path.exists() and self.info_path.exists():
             try:
-                data = np.load(str(self.emb_path))
-                vectors = data["vectors"]
-                meta = json.loads(self.meta_path.read_text(encoding="utf-8"))
-                info = json.loads(self.info_path.read_text(encoding="utf-8"))
-                if self._is_index_compatible(info, vectors, meta):
-                    self.vectors = vectors
-                    self.meta = meta
-                    self.index_info = info
-                    return
+                with index_file_lock(self.emb_path, shared=True):
+                    loaded = self._load_from_disk_unlocked()
+                if loaded is not None:
+                    vectors, meta, info = loaded
+                    if self._is_index_compatible(info, vectors, meta):
+                        self.vectors = vectors
+                        self.meta = meta
+                        self.index_info = info
+                        return
             except Exception as exc:
                 logger.warning("Failed loading cached embeddings (%s); rebuilding.", exc)
         self._rebuild()
 
-    def _rebuild(self) -> None:
-        self.meta, self.vectors = build_index(embeddings_path=self.emb_path)
+    def _rebuild(self, locked: bool = False) -> None:
+        if locked:
+            self.meta, self.vectors = _build_index_unlocked(embeddings_path=self.emb_path)
+        else:
+            self.meta, self.vectors = build_index(embeddings_path=self.emb_path)
         if self.info_path.exists():
             self.index_info = json.loads(self.info_path.read_text(encoding="utf-8"))
         else:
@@ -227,39 +242,55 @@ class LocalKnowledgeSearch:
     ) -> None:
         """Immediately index a newly resolved knowledge entry into search."""
         entry_key = f"kb#{entry_id}"
-        if any(item.get("id") == entry_key for item in self.meta):
-            return
-
         text = (
             f"[{equipment_id}] Symptom: {symptom} | Cause: {cause} | "
             f"Fix: {fix} (from {source_handover_id})"
         )
-        new_vec, vec_info = embed_texts_with_info([text], task_type="RETRIEVAL_DOCUMENT")
-        if len(self.vectors) == 0:
-            self.vectors = new_vec
-            self.index_info = {
-                **vec_info,
-                "generated_at": datetime.now(timezone.utc).isoformat(),
-            }
-        elif new_vec.shape[1] == self.vectors.shape[1]:
-            self.vectors = np.vstack([self.vectors, new_vec])
-        else:
-            self._rebuild()
-            new_vec, vec_info = embed_texts_with_info([text], task_type="RETRIEVAL_DOCUMENT")
-            self.vectors = np.vstack([self.vectors, new_vec])
-            self.index_info = {
-                **vec_info,
-                "generated_at": datetime.now(timezone.utc).isoformat(),
-            }
 
-        self.meta.append({
-            "id": f"kb#{entry_id}",
-            "source": "knowledge_base",
-            "section": entry_id,
-            "text": text,
-            "lang": "en",
-        })
-        self.index_info["chunk_count"] = len(self.meta)
-        np.savez_compressed(str(self.emb_path), vectors=self.vectors)
-        self.meta_path.write_text(json.dumps(self.meta, indent=2, ensure_ascii=False), encoding="utf-8")
-        self.info_path.write_text(json.dumps(self.index_info, indent=2, ensure_ascii=False), encoding="utf-8")
+        with index_file_lock(self.emb_path):
+            try:
+                loaded = self._load_from_disk_unlocked()
+                if loaded is not None:
+                    vectors, meta, info = loaded
+                    if self._is_index_compatible(info, vectors, meta):
+                        self.vectors = vectors
+                        self.meta = meta
+                        self.index_info = info
+            except Exception as exc:
+                logger.warning("Failed reloading index in add_entry (%s); using in-memory state.", exc)
+
+            if any(item.get("id") == entry_key for item in self.meta):
+                return
+
+            new_vec, vec_info = embed_texts_with_info([text], task_type="RETRIEVAL_DOCUMENT")
+            if len(self.vectors) == 0:
+                self.vectors = new_vec
+                self.index_info = {
+                    **vec_info,
+                    "generated_at": datetime.now(timezone.utc).isoformat(),
+                }
+            elif new_vec.shape[1] == self.vectors.shape[1]:
+                self.vectors = np.vstack([self.vectors, new_vec])
+                if not self.index_info.get("backend"):
+                    self.index_info = {
+                        **vec_info,
+                        "generated_at": datetime.now(timezone.utc).isoformat(),
+                    }
+            else:
+                self._rebuild(locked=True)
+                new_vec, vec_info = embed_texts_with_info([text], task_type="RETRIEVAL_DOCUMENT")
+                self.vectors = np.vstack([self.vectors, new_vec])
+                self.index_info = {
+                    **vec_info,
+                    "generated_at": datetime.now(timezone.utc).isoformat(),
+                }
+
+            self.meta.append({
+                "id": entry_key,
+                "source": "knowledge_base",
+                "section": entry_id,
+                "text": text,
+                "lang": "en",
+            })
+            self.index_info["chunk_count"] = len(self.meta)
+            save_index_atomic(self.emb_path, self.meta, self.vectors, self.index_info)

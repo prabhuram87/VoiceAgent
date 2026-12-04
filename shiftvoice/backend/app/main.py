@@ -2,19 +2,29 @@
 
 from __future__ import annotations
 
-import hmac
 import logging
-import uuid
+import secrets
 from contextlib import asynccontextmanager
 from typing import Any, Optional
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from backend.app.audio.noise import get_noise_backend_name, make_noise_filter
+from backend.app.auth import (
+    authenticate_token,
+    check_ws_rate_limit,
+    extract_bearer_token,
+    get_client_ip,
+    issue_ws_ticket,
+    require_api_auth,
+    validate_auth_config,
+    validate_cors_origins,
+    verify_ws_ticket,
+)
 from backend.app.config import ROOT_DIR, get_settings
 from backend.app.flow import FlowStateMachine, Phase
 from backend.app.guard import get_action_guard
@@ -39,11 +49,13 @@ logger = logging.getLogger("shiftvoice.main")
 
 # Active sessions keyed by session_id
 _active_sessions: dict[str, tuple[LiveSessionManager, FlowStateMachine]] = {}
+_session_owners: dict[str, str] = {}
 _default_flow = FlowStateMachine(initial_phase=Phase.IDLE)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    validate_auth_config()
     counts = seed_database()
     reconciled = get_action_guard().reconcile_stale_actions()
     if reconciled:
@@ -59,9 +71,10 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="ShiftVoice", version="0.1.0", lifespan=lifespan)
 
-allowed_origins = [
-    o.strip() for o in settings.cors_allowed_origins.split(",") if o.strip()
-]
+allowed_origins = validate_cors_origins(
+    [o.strip() for o in settings.cors_allowed_origins.split(",") if o.strip()],
+    allow_credentials=False,
+)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=allowed_origins,
@@ -71,26 +84,37 @@ app.add_middleware(
 )
 
 
-def _check_token(candidate: Optional[str]) -> bool:
-    expected = get_settings().demo_access_token
-    if not expected:
-        return True
-    if not candidate:
-        return False
-    return hmac.compare_digest(candidate.strip(), expected)
+@app.middleware("http")
+async def enforce_request_size_limit(request: Request, call_next):
+    max_bytes = get_settings().max_request_bytes
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            if int(content_length) > max_bytes:
+                return JSONResponse(status_code=413, content={"detail": "Payload Too Large"})
+        except ValueError:
+            return JSONResponse(status_code=400, content={"detail": "Invalid Content-Length header"})
+    body = await request.body()
+    if len(body) > max_bytes:
+        return JSONResponse(status_code=413, content={"detail": "Payload Too Large"})
+    return await call_next(request)
 
 
-async def require_api_auth(
-    authorization: Optional[str] = Header(default=None),
-    x_api_key: Optional[str] = Header(default=None),
-) -> None:
-    if not get_settings().demo_access_token:
+@app.exception_handler(Exception)
+async def safe_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    logger.error("Unhandled error on %s %s: %s", request.method, request.url.path, type(exc).__name__)
+    return JSONResponse(status_code=500, content={"detail": "Internal server error."})
+
+
+def _assert_session_owner(session_id: Optional[str], principal: str) -> None:
+    if not session_id:
         return
-    bearer = None
-    if authorization and authorization.lower().startswith("bearer "):
-        bearer = authorization[7:].strip()
-    if not (_check_token(bearer) or _check_token(x_api_key)):
-        raise HTTPException(status_code=401, detail="Unauthorized: valid Bearer token or X-API-Key required.")
+    owner = _session_owners.get(session_id)
+    if owner is not None and owner != principal:
+        raise HTTPException(
+            status_code=403,
+            detail="Forbidden: session belongs to another principal.",
+        )
 
 
 class PhaseRequest(BaseModel):
@@ -129,21 +153,35 @@ async def health() -> JSONResponse:
     )
 
 
-@app.get("/api/metrics", dependencies=[Depends(require_api_auth)])
-async def api_metrics(session_id: Optional[str] = Query(default=None)) -> JSONResponse:
+@app.post("/api/ws-ticket")
+async def api_ws_ticket(principal: str = Depends(require_api_auth)) -> JSONResponse:
+    ticket, expires_in = issue_ws_ticket(principal)
+    return JSONResponse({"ticket": ticket, "expires_in": expires_in})
+
+
+@app.get("/api/metrics")
+async def api_metrics(
+    session_id: Optional[str] = Query(default=None),
+    principal: str = Depends(require_api_auth),
+) -> JSONResponse:
     if session_id:
+        _assert_session_owner(session_id, principal)
         return JSONResponse({"session_id": session_id, **get_session_metrics(session_id).snapshot()})
     return JSONResponse(get_aggregate_metrics())
 
 
-@app.post("/api/phase", dependencies=[Depends(require_api_auth)])
-async def api_phase(req: PhaseRequest) -> JSONResponse:
+@app.post("/api/phase")
+async def api_phase(
+    req: PhaseRequest,
+    principal: str = Depends(require_api_auth),
+) -> JSONResponse:
     try:
         target = Phase(req.phase.upper())
     except ValueError:
         raise HTTPException(status_code=400, detail=f"Invalid phase: {req.phase}")
 
     if req.session_id:
+        _assert_session_owner(req.session_id, principal)
         if req.session_id not in _active_sessions:
             raise HTTPException(status_code=404, detail=f"Session '{req.session_id}' not found.")
         mgr, flow = _active_sessions[req.session_id]
@@ -166,10 +204,16 @@ async def api_phase(req: PhaseRequest) -> JSONResponse:
     return JSONResponse({"phase": _default_flow.phase.value})
 
 
-@app.post("/api/confirm", dependencies=[Depends(require_api_auth)])
-async def api_confirm(req: ConfirmRequest) -> JSONResponse:
+@app.post("/api/confirm")
+async def api_confirm(
+    req: ConfirmRequest,
+    principal: str = Depends(require_api_auth),
+) -> JSONResponse:
     guard = get_action_guard()
-    sid = req.session_id or guard.get_pending_session_id(req.pending_id) or "default"
+    pending_sid = guard.get_pending_session_id(req.pending_id)
+    _assert_session_owner(req.session_id, principal)
+    _assert_session_owner(pending_sid, principal)
+    sid = req.session_id or pending_sid or "default"
     metrics = get_session_metrics(sid)
 
     res = guard.confirm_action(
@@ -207,15 +251,18 @@ async def api_confirm(req: ConfirmRequest) -> JSONResponse:
     return JSONResponse(res)
 
 
-@app.post("/api/glossary/learn", dependencies=[Depends(require_api_auth)])
-async def api_glossary_learn(req: GlossaryLearnRequest) -> JSONResponse:
+@app.post("/api/glossary/learn")
+async def api_glossary_learn(
+    req: GlossaryLearnRequest,
+    principal: str = Depends(require_api_auth),
+) -> JSONResponse:
     entry = get_glossary_resolver().learn_mapping(
         term=req.term,
         target_id=req.target_id,
         target_type=req.target_type,
         lang=req.lang,
     )
-    log_audit("system", "glossary_learned", payload=entry)
+    log_audit(principal, "glossary_learned", payload=entry)
     return JSONResponse({"status": "learned", "entry": entry})
 
 
@@ -224,16 +271,45 @@ async def ws_voice(
     websocket: WebSocket,
     lang: str = Query(default="hi-en"),
     ptt: bool = Query(default=False),
+    ticket: Optional[str] = Query(default=None),
     token: Optional[str] = Query(default=None),
 ) -> None:
-    if get_settings().demo_access_token:
-        auth_header = websocket.headers.get("authorization")
-        bearer = auth_header[7:].strip() if auth_header and auth_header.lower().startswith("bearer ") else None
-        if not (_check_token(token) or _check_token(bearer)):
+    s = get_settings()
+    try:
+        validate_auth_config(s)
+    except RuntimeError:
+        await websocket.close(code=1008, reason="Service misconfigured")
+        return
+
+    if not check_ws_rate_limit(get_client_ip(websocket), s):
+        await websocket.close(code=1008, reason="Rate limit exceeded")
+        return
+
+    if token is not None:
+        await websocket.close(code=1008, reason="Unauthorized")
+        return
+
+    principal: Optional[str] = None
+    if ticket is not None:
+        principal = verify_ws_ticket(ticket, s)
+        if not principal:
             await websocket.close(code=1008, reason="Unauthorized")
             return
+    else:
+        bearer = extract_bearer_token(websocket.headers.get("authorization"))
+        if bearer is not None:
+            principal = authenticate_token(bearer, s)
+            if not principal:
+                await websocket.close(code=1008, reason="Unauthorized")
+                return
+        elif s.demo_access_token.strip():
+            await websocket.close(code=1008, reason="Unauthorized")
+            return
+        else:
+            principal = "dev-anonymous"
+
     await websocket.accept()
-    session_id = f"sess-{uuid.uuid4().hex[:8]}"
+    session_id = f"sess-{secrets.token_urlsafe(12)}"
     flow = FlowStateMachine(initial_phase=_default_flow.phase, listener_lang=lang)
     metrics = get_session_metrics(session_id)
     noise_fn = make_noise_filter(
@@ -268,10 +344,12 @@ async def ws_voice(
         initial_ptt=ptt,
     )
     _active_sessions[mgr.session_id] = (mgr, flow)
+    _session_owners[mgr.session_id] = principal
     try:
         await mgr.run()
     finally:
         _active_sessions.pop(mgr.session_id, None)
+        _session_owners.pop(mgr.session_id, None)
 
 
 frontend_dir = ROOT_DIR / "frontend"

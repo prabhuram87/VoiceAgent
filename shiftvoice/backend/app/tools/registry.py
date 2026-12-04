@@ -131,7 +131,12 @@ def get_live_tool_declarations() -> list[types.Tool]:
             name="propose_action",
             description=(
                 "Propose a write action (log_handover, create_work_order, flag_safety_issue, save_knowledge_entry). "
-                "Does NOT execute yet; returns readback text to speak to the user for yes/no confirmation."
+                "Does NOT execute yet; returns readback text to speak to the user for yes/no confirmation. "
+                "Required args by tool: "
+                "log_handover -> {record: {equipment_id, issue, action_taken, open_risk, follow_up_due (YYYY-MM-DD HH:MM), owner}}; "
+                "create_work_order -> {equipment_id, summary, priority (low|medium|high|critical), due (YYYY-MM-DD HH:MM)}; "
+                "flag_safety_issue -> {equipment_id, description}; "
+                "save_knowledge_entry -> {equipment_id, symptom, cause, fix, source_handover_id}."
             ),
             parameters=types.Schema(
                 type=types.Type.OBJECT,

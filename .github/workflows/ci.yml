@@ -2,12 +2,13 @@ name: ShiftVoice CI
 
 on:
   push:
-    branches: [main, "feature/**"]
+    branches: [main, dev, "feature/**"]
   pull_request:
-    branches: [main]
+    branches: [main, dev]
 
 jobs:
-  test-and-eval:
+  offline-ci:
+    name: Offline Tests, Migrations, Security & Component Eval
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -27,20 +28,34 @@ jobs:
         with:
           node-version: "20"
 
-      - name: Install dependencies
+      - name: Install & verify dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
+          python -m pip check
 
       - name: Frontend JS syntax check
         run: node --check frontend/app.js
 
-      - name: Run unit and integration tests
+      - name: Run offline unit, security, migration & multiprocess tests
         env:
           GOOGLE_GENAI_USE_VERTEXAI: "false"
-        run: python -m pytest -v -m "not vertex_integration"
+        run: |
+          python -m pytest -v -m "not vertex_integration" --junitxml=ci-junit.xml
 
-      - name: Run deterministic component evaluation
+      - name: Run deterministic component evaluation (offline fallback)
         env:
           GOOGLE_GENAI_USE_VERTEXAI: "false"
-        run: PYTHONPATH=. python -m eval.run_eval --component-only
+        run: |
+          PYTHONPATH=. python -m eval.run_eval --component-only
+
+      - name: Publish CI summary
+        if: always()
+        run: |
+          {
+            echo "### ShiftVoice Offline CI Summary"
+            echo "- Frontend JS syntax: checked via \`node --check frontend/app.js\`"
+            echo "- Offline pytest (\`-m \"not vertex_integration\"\`) excludes authenticated Vertex AI tests (not falsely marked as passed)."
+            echo ""
+            cat eval/report.md || true
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -114,6 +114,14 @@ shiftvoice/
 
 ## Cloud Run Deployment
 
+See `shiftvoice/deploy.sh` (`ENVIRONMENT=production`, `--max-instances 1`, `--no-allow-unauthenticated` by default).
+
+## Security, Persistence & Deployment Notes
+
+- **Fail-Closed Production Auth:** When `ENVIRONMENT=production`, `main.py` refuses to start unless `DEMO_ACCESS_TOKEN` is configured (`ALLOW_DEV_AUTH_BYPASS=true` is rejected in production). WebSocket connections authenticate via short-lived (`30s` TTL), single-use HMAC-signed tickets from `POST /api/ws-ticket` (no long-lived tokens in URL query parameters). Sessions and pending actions are bound to the authenticated principal.
+- **SQLite WAL & Single-Instance Cloud Run:** `db.py` enables `PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;` and `deploy.sh` pins `--max-instances 1` with `REQUIRE_VERTEX_EMBEDDINGS=true`. Session affinity is best-effort routing only and does not provide multi-instance state durability; multi-instance production requires Cloud SQL PostgreSQL and Vertex AI Vector Search.
+- **Known Limitations:** `gemini-2.5-flash` (`TEXT_MODEL`) returns `404 NOT_FOUND` on project `buildwithgemini-516708` (so ADK `InMemoryRunner` eval is `NOT RUN`, while live `gemini-live-2.5-flash-native-audio` agent eval is `13/15`). Supervisor notifications (`flag_safety_issue`) are mocked in SQLite.
+
 ```bash
 cd shiftvoice
 chmod +x deploy.sh

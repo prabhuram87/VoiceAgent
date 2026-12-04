@@ -13,6 +13,8 @@
   let currentSessionId = null;
   let userInitiatedDisconnect = false;
   let preserveMicOnClose = false;
+  let authRequired = false;
+  let wsConnecting = false;
   let reconnectAttempts = 0;
   let reconnectTimer = null;
   const MAX_RECONNECT_DELAY_MS = 16000;
@@ -225,6 +227,7 @@
       if (backend !== "off") {
         serverNoiseBackend = backend;
       }
+      authRequired = Boolean(data.auth_required);
       if (data.auth_required && authTokenInput) {
         authTokenInput.style.display = "inline-block";
         if (!authTokenInput.value) authTokenInput.value = getAuthToken();
@@ -356,16 +359,46 @@
     }
   }
 
-  function openWs() {
-    if (ws && (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN)) {
+  async function openWs() {
+    if (wsConnecting || (ws && (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN))) {
       return;
     }
     userInitiatedDisconnect = false;
     const proto = location.protocol === "https:" ? "wss" : "ws";
     const lang = langSelect.value;
     const tok = getAuthToken();
-    const tokenParam = tok ? `&token=${encodeURIComponent(tok)}` : "";
-    ws = new WebSocket(`${proto}://${location.host}/ws/voice?lang=${encodeURIComponent(lang)}&ptt=${pttMode}${tokenParam}`);
+    let ticketParam = "";
+    if (authRequired || tok) {
+      wsConnecting = true;
+      try {
+        const res = await fetch("/api/ws-ticket", {
+          method: "POST",
+          headers: authHeaders(),
+        });
+        if (!res.ok) {
+          connStatus.textContent = "Unauthorized";
+          connStatus.className = "pill disconnected";
+          connectBtn.textContent = "Connect";
+          return;
+        }
+        const ticketData = await res.json();
+        if (!ticketData || !ticketData.ticket) {
+          connStatus.textContent = "Unauthorized";
+          connStatus.className = "pill disconnected";
+          connectBtn.textContent = "Connect";
+          return;
+        }
+        ticketParam = `&ticket=${encodeURIComponent(ticketData.ticket)}`;
+      } catch (_) {
+        connStatus.textContent = "Auth Error";
+        connStatus.className = "pill disconnected";
+        connectBtn.textContent = "Connect";
+        return;
+      } finally {
+        wsConnecting = false;
+      }
+    }
+    ws = new WebSocket(`${proto}://${location.host}/ws/voice?lang=${encodeURIComponent(lang)}&ptt=${pttMode}${ticketParam}`);
     ws.binaryType = "arraybuffer";
     ws.onopen = () => {
       reconnectAttempts = 0;

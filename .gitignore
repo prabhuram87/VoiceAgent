@@ -4,6 +4,9 @@ __pycache__/
 .pytest_cache/
 .env
 *.db
+*.db-wal
+*.db-shm
+*.lock
 *.npz
 shiftvoice/data/embeddings.json
 .DS_Store

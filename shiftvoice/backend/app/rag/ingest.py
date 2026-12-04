@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import logging
+import os
 import re
+import tempfile
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 import numpy as np
 
@@ -24,6 +28,73 @@ EMBED_BATCH_SIZE = 100
 def info_path_for(embeddings_path: Path) -> Path:
     """Return the index metadata file path paired with an embeddings .npz file."""
     return embeddings_path.with_name(f"{embeddings_path.stem}_info.json")
+
+
+def lock_path_for(embeddings_path: Path) -> Path:
+    """Return the advisory file-lock path paired with an embeddings .npz file."""
+    return Path(f"{embeddings_path}.lock")
+
+
+@contextmanager
+def index_file_lock(embeddings_path: Path, shared: bool = False) -> Iterator[None]:
+    """Acquire an advisory fcntl.flock around index reads/writes."""
+    embeddings_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = lock_path_for(embeddings_path)
+    mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+    with lock_path.open("a+", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), mode)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def _atomic_write_json(target_path: Path, payload: Any) -> None:
+    """Atomically write JSON to target_path via a same-directory temp file + os.replace."""
+    fd, tmp_str = tempfile.mkstemp(
+        prefix=f".{target_path.stem}.",
+        suffix=".tmp.json",
+        dir=str(target_path.parent),
+    )
+    tmp_path = Path(tmp_str)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(payload, indent=2, ensure_ascii=False))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, target_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def save_index_atomic(
+    emb_path: Path,
+    meta: list[dict[str, Any]],
+    vectors: np.ndarray,
+    info: dict[str, Any],
+) -> None:
+    """Atomically persist embeddings.npz, embeddings.json, and embeddings_info.json."""
+    emb_path.parent.mkdir(parents=True, exist_ok=True)
+    meta_path = emb_path.with_suffix(".json")
+    info_path = info_path_for(emb_path)
+
+    tmp_emb_fd, tmp_emb_str = tempfile.mkstemp(
+        prefix=f".{emb_path.stem}.",
+        suffix=".tmp.npz",
+        dir=str(emb_path.parent),
+    )
+    os.close(tmp_emb_fd)
+    tmp_emb_path = Path(tmp_emb_str)
+    try:
+        np.savez_compressed(str(tmp_emb_path), vectors=vectors)
+        os.replace(tmp_emb_path, emb_path)
+    except Exception:
+        tmp_emb_path.unlink(missing_ok=True)
+        raise
+
+    _atomic_write_json(meta_path, meta)
+    _atomic_write_json(info_path, info)
 
 
 @dataclass
@@ -206,16 +277,14 @@ def load_all_chunks(data_dir: Optional[Path] = None) -> list[KnowledgeChunk]:
     return chunks
 
 
-def build_index(
+def _build_index_unlocked(
     data_dir: Optional[Path] = None,
     embeddings_path: Optional[Path] = None,
 ) -> tuple[list[dict[str, Any]], np.ndarray]:
-    """Build and persist the vector index and its metadata."""
+    """Build and atomically persist the vector index without acquiring the file lock."""
     settings = get_settings()
     emb_path = embeddings_path or settings.resolve_path(settings.embeddings_path)
     emb_path.parent.mkdir(parents=True, exist_ok=True)
-    meta_path = emb_path.with_suffix(".json")
-    info_path = info_path_for(emb_path)
 
     chunks = load_all_chunks(data_dir)
     texts = [c.text for c in chunks]
@@ -226,9 +295,7 @@ def build_index(
     ]
     info["generated_at"] = datetime.now(timezone.utc).isoformat()
     info["chunk_count"] = len(meta)
-    np.savez_compressed(str(emb_path), vectors=vectors)
-    meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
-    info_path.write_text(json.dumps(info, indent=2, ensure_ascii=False), encoding="utf-8")
+    save_index_atomic(emb_path, meta, vectors, info)
     logger.info(
         "Indexed %d knowledge chunks to %s (backend=%s, model=%s, dim=%s)",
         len(meta),
@@ -238,6 +305,17 @@ def build_index(
         info["dimensions"],
     )
     return meta, vectors
+
+
+def build_index(
+    data_dir: Optional[Path] = None,
+    embeddings_path: Optional[Path] = None,
+) -> tuple[list[dict[str, Any]], np.ndarray]:
+    """Build and persist the vector index and its metadata under an advisory file lock."""
+    settings = get_settings()
+    emb_path = embeddings_path or settings.resolve_path(settings.embeddings_path)
+    with index_file_lock(emb_path):
+        return _build_index_unlocked(data_dir=data_dir, embeddings_path=emb_path)
 
 
 if __name__ == "__main__":
