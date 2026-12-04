@@ -5,5 +5,5 @@ __pycache__/
 .env
 *.db
 *.npz
-shiftvaani/data/embeddings.json
+shiftvoice/data/embeddings.json
 .DS_Store

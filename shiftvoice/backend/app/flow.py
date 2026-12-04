@@ -29,7 +29,7 @@ ALLOWED_TRANSITIONS: dict[Phase, set[Phase]] = {
 
 
 class FlowStateMachine:
-    """Server-side phase state machine for ShiftVaani."""
+    """Server-side phase state machine for ShiftVoice."""
 
     def __init__(self, initial_phase: Phase = Phase.IDLE, listener_lang: str = "hi-en") -> None:
         self.phase: Phase = initial_phase

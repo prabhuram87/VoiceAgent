@@ -1,4 +1,4 @@
-"""Evaluation harness for ShiftVaani (tool, RAG, glossary, guardrails, noise, latency)."""
+"""Evaluation harness for ShiftVoice (tool, RAG, glossary, guardrails, noise, latency)."""
 
 from __future__ import annotations
 
@@ -192,7 +192,7 @@ def main() -> None:
     noise_bench = run_noise_benchmark()
 
     lines = [
-        "# ShiftVaani Evaluation Report",
+        "# ShiftVoice Evaluation Report",
         "",
         f"- **Total cases:** {len(results)}",
         f"- **Overall pass:** {total_pass}/{len(results)} ({round(100 * total_pass / len(results), 1)}%)",

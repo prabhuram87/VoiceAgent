@@ -8,7 +8,7 @@ from typing import Any
 
 from backend.app.store.db import get_connection, utc_now_iso
 
-logger = logging.getLogger("shiftvaani.safety")
+logger = logging.getLogger("shiftvoice.safety")
 
 
 def flag_safety_issue(equipment_id: str, description: str) -> dict[str, Any]:

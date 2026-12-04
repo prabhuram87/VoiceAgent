@@ -3,6 +3,6 @@ __pycache__/
 *.pyc
 .pytest_cache/
 .env
-data/shiftvaani.db
+data/shiftvoice.db
 data/embeddings.npz
 data/embeddings.json

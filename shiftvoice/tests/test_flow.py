@@ -17,7 +17,7 @@ def test_flow_transitions():
 def test_prompt_cards_are_compact():
     flow = FlowStateMachine(initial_phase=Phase.CAPTURE, listener_lang="ta-en")
     prompt = flow.build_system_instruction()
-    assert "ShiftVaani" in prompt
+    assert "ShiftVoice" in prompt
     assert "CAPTURE" in prompt
     assert "ta-en" in prompt
     # Base + phase card should stay compact (< 400 words)

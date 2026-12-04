@@ -12,7 +12,7 @@ import numpy as np
 from backend.app.config import get_settings
 from backend.app.rag.ingest import build_index, embed_texts
 
-logger = logging.getLogger("shiftvaani.rag.search")
+logger = logging.getLogger("shiftvoice.rag.search")
 
 
 class KnowledgeSearchBackend(Protocol):

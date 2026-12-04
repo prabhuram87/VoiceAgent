@@ -29,7 +29,7 @@ class Settings(BaseSettings):
     min_score: float = 0.35
     max_actions_per_session: int = 10
     confirmation_ttl_seconds: int = 60
-    db_path: str = "data/shiftvaani.db"
+    db_path: str = "data/shiftvoice.db"
     embeddings_path: str = "data/embeddings.npz"
 
     price_text_in_per_1m: float = 0.15

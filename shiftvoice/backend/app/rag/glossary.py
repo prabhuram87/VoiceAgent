@@ -12,7 +12,7 @@ from rapidfuzz import fuzz
 
 from backend.app.config import ROOT_DIR
 
-logger = logging.getLogger("shiftvaani.glossary")
+logger = logging.getLogger("shiftvoice.glossary")
 
 DEFAULT_GLOSSARY_PATH = ROOT_DIR / "data" / "glossary.json"
 DEFAULT_EQUIPMENT_PATH = ROOT_DIR / "data" / "equipment.json"

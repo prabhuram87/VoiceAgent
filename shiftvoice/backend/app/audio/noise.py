@@ -8,7 +8,7 @@ from typing import Callable
 
 import numpy as np
 
-logger = logging.getLogger("shiftvaani.audio.noise")
+logger = logging.getLogger("shiftvoice.audio.noise")
 
 
 class NoiseSuppressor:

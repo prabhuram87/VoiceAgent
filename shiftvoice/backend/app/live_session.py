@@ -1,4 +1,4 @@
-"""Gemini Live session manager for ShiftVaani.
+"""Gemini Live session manager for ShiftVoice.
 
 Manages one Gemini Live session per browser WebSocket:
 - Streams 16 kHz 16-bit PCM mono audio from client to Gemini Live
@@ -25,7 +25,7 @@ from google.genai import types
 
 from backend.app.config import get_settings
 
-logger = logging.getLogger("shiftvaani.live")
+logger = logging.getLogger("shiftvoice.live")
 
 
 def create_genai_client() -> genai.Client:

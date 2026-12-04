@@ -1,4 +1,4 @@
-# ShiftVaani
+# ShiftVoice
 
 Real-time voice-to-voice shift-handover and maintenance knowledge agent built on **Gemini Live (Vertex AI)**, **FastAPI**, **Google ADK**, and **SQLite**. Supports English, Hinglish, and Tanglish for Packaging Line 3 maintenance technicians.
 
@@ -14,7 +14,7 @@ flowchart LR
     Registry --> ReadTools["Read Tools: lookup_equipment, search_knowledge, get_briefing, check_spare_stock"]
     Registry --> Guard["ActionGuard (propose_action -> 60s TTL + SHA-256 -> confirm_action)"]
     Guard --> WriteTools["Write Tools: log_handover, create_work_order, flag_safety_issue, save_knowledge_entry"]
-    ReadTools --> SQLite["SQLite + Vector Index (data/shiftvaani.db, embeddings.npz)"]
+    ReadTools --> SQLite["SQLite + Vector Index (data/shiftvoice.db, embeddings.npz)"]
     WriteTools --> SQLite
 ```
 
@@ -22,7 +22,7 @@ flowchart LR
 
 1. **Create virtual environment and install dependencies:**
    ```bash
-   cd shiftvaani
+   cd shiftvoice
    uv venv .venv && source .venv/bin/activate
    uv pip install -r requirements.txt
    ```

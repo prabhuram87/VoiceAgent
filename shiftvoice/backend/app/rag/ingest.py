@@ -14,7 +14,7 @@ import numpy as np
 
 from backend.app.config import ROOT_DIR, get_settings
 
-logger = logging.getLogger("shiftvaani.rag.ingest")
+logger = logging.getLogger("shiftvoice.rag.ingest")
 
 DATA_DIR = ROOT_DIR / "data"
 

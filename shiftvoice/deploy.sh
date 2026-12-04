@@ -3,7 +3,7 @@ set -euo pipefail
 
 PROJECT_ID="${GOOGLE_CLOUD_PROJECT:?Set GOOGLE_CLOUD_PROJECT}"
 REGION="${GOOGLE_CLOUD_LOCATION:-us-central1}"
-SERVICE_NAME="${SERVICE_NAME:-shiftvaani}"
+SERVICE_NAME="${SERVICE_NAME:-shiftvoice}"
 LIVE_MODEL="${LIVE_MODEL:-gemini-live-2.5-flash-native-audio}"
 TEXT_MODEL="${TEXT_MODEL:-gemini-2.5-flash}"
 EMBEDDING_MODEL="${EMBEDDING_MODEL:-gemini-embedding-001}"

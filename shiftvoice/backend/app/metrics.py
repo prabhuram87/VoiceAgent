@@ -1,4 +1,4 @@
-"""Latency, token/audio usage, cost, and event counters for ShiftVaani."""
+"""Latency, token/audio usage, cost, and event counters for ShiftVoice."""
 
 from __future__ import annotations
 

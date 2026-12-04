@@ -1,1 +1,0 @@
-"""ShiftVaani application package."""

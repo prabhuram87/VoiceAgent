@@ -1,4 +1,4 @@
-"""FastAPI entrypoint for ShiftVaani."""
+"""FastAPI entrypoint for ShiftVoice."""
 
 from __future__ import annotations
 
@@ -33,7 +33,7 @@ logging.basicConfig(
     level=getattr(logging, settings.log_level.upper(), logging.INFO),
     format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
 )
-logger = logging.getLogger("shiftvaani.main")
+logger = logging.getLogger("shiftvoice.main")
 
 # Active sessions keyed by session_id
 _active_sessions: dict[str, tuple[LiveSessionManager, FlowStateMachine]] = {}
@@ -44,11 +44,11 @@ _default_flow = FlowStateMachine(initial_phase=Phase.IDLE)
 async def lifespan(app: FastAPI):
     counts = seed_database()
     get_search_backend()
-    logger.info("ShiftVaani startup complete (seeded=%s)", counts)
+    logger.info("ShiftVoice startup complete (seeded=%s)", counts)
     yield
 
 
-app = FastAPI(title="ShiftVaani", version="0.1.0", lifespan=lifespan)
+app = FastAPI(title="ShiftVoice", version="0.1.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -83,7 +83,7 @@ async def health() -> JSONResponse:
     return JSONResponse(
         {
             "status": "ok",
-            "service": "shiftvaani",
+            "service": "shiftvoice",
             "live_model": settings.live_model,
             "noise_filter": settings.noise_filter,
         }
