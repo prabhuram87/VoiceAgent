@@ -22,6 +22,7 @@ from backend.app.cmms.outbox import (
     get_cmms_provider,
     list_outbox,
     process_outbox_once,
+    reconcile_stale_outbox,
     retry_outbox_item,
 )
 from backend.app.cmms.rest import RestCMMSProvider

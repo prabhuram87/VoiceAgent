@@ -146,11 +146,28 @@
     };
   }
 
+  function formatCmmsStatus(sync) {
+    if (!sync || !sync.status) return "";
+    const st = String(sync.status).toUpperCase();
+    const mode = sync.provider_mode ? ` (${sync.provider_mode})` : "";
+    if (st === "SYNCED") {
+      return `CMMS SYNCED${mode}: ${sync.external_id || "external ID recorded"}`;
+    }
+    if (st === "SYNC_PENDING" || st === "RETRY_PENDING" || st === "SYNCING") {
+      return `LOCAL COMMITTED — CMMS ${st}${mode} (external work order not yet confirmed)`;
+    }
+    if (st === "FAILED_REQUIRES_REVIEW") {
+      return `LOCAL COMMITTED — CMMS FAILED_REQUIRES_REVIEW${mode}: ${sync.error || "manual review required"}`;
+    }
+    return `LOCAL_COMMITTED${mode} (external CMMS sync not performed)`;
+  }
+
   function addActionLog(tool, args, result) {
     const logEl = $("action-log");
     const box = document.createElement("div");
     box.className = "item-box";
-    box.innerHTML = `<strong>${tool}</strong><br/><code>${JSON.stringify(args)}</code><br/><span>${JSON.stringify(result).slice(0, 180)}</span>`;
+    const cmmsNote = result && result.cmms_sync ? `<br/><em>${formatCmmsStatus(result.cmms_sync)}</em>` : "";
+    box.innerHTML = `<strong>${tool}</strong><br/><code>${JSON.stringify(args)}</code><br/><span>${JSON.stringify(result).slice(0, 180)}</span>${cmmsNote}`;
     logEl.prepend(box);
   }
 

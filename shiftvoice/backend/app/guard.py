@@ -328,6 +328,34 @@ class ActionGuard:
         finally:
             conn.close()
 
+    def get_active_pending(self, session_id: str) -> Optional[dict[str, Any]]:
+        """Return the latest non-expired PENDING action for session_id, or None."""
+        now = time.time()
+        with self._lock:
+            self._prune_expired_locked(now)
+            conn = get_connection()
+            try:
+                row = conn.execute(
+                    """
+                    SELECT pending_id, tool_name, readback, expires_at
+                    FROM pending_actions
+                    WHERE session_id = ? AND status = 'PENDING' AND expires_at >= ?
+                    ORDER BY created_at DESC
+                    LIMIT 1
+                    """,
+                    (session_id, now),
+                ).fetchone()
+                if row is None:
+                    return None
+                return {
+                    "pending_id": row["pending_id"],
+                    "tool_name": row["tool_name"],
+                    "readback": row["readback"],
+                    "expires_at": float(row["expires_at"]),
+                }
+            finally:
+                conn.close()
+
     def get_pending_session_id(self, pending_id: str) -> Optional[str]:
         """Return the owning session_id for a non-expired PENDING action, or None."""
         now = time.time()
