@@ -21,9 +21,11 @@
    - Resolves 44+ English/Hindi/Tamil slang terms (e.g., *dabba sealer*, *mudal motor*, *conveyor motor*) via exact, normalized, and `rapidfuzz` matching; triggers clarification when ambiguous (`confidence < 0.8` or 2+ candidates).
    - Indexes manuals, past tickets, and handovers using `gemini-embedding-001` (with offline hash-embedding fallback) and enforces `MIN_SCORE` refusal when no verified match exists.
    - **Knowledge Write-Back:** Resolved faults saved via `save_knowledge_entry` are immediately indexed into vector search for instant re-query.
-4. **Confirmation Guardrails (`guard.py`):**
+4. **Durable Confirmation Guardrails (`guard.py`):**
    - Write tools (`log_handover`, `create_work_order`, `flag_safety_issue`, `save_knowledge_entry`) never execute directly.
-   - Enforces `propose_action` -> spoken read-back -> `confirm_action` with 60s TTL, SHA-256 argument hash verification, input validation, per-session rate limiting, and SQLite `audit_log`.
+   - Enforces `propose_action` -> spoken read-back -> `confirm_action` with 120s TTL, SHA-256 argument hash verification, input validation, per-session rate limiting, and SQLite `audit_log`.
+   - Persists a durable action lifecycle (`PENDING -> PROCESSING -> COMPLETED / FAILED / CANCELLED / EXPIRED`) in SQLite `pending_actions` using `BEGIN IMMEDIATE` atomic lease claims (`action_lease_seconds=30`), deterministic `idempotency_key` business writes, and `reconcile_stale_actions()` / `recover_failed_action()` for crash recovery.
+   - **Guarantee & Limitation:** Provides atomic single-winner lease claims and idempotent SQLite business writes on reconciliation, rather than distributed 2PC exactly-once guarantees across external systems.
 5. **Noise Handling & Live Metrics:**
    - Pluggable server-side noise suppressor (`off | rnnoise | deepfilter`) with per-chunk latency tracking.
    - Real-time footer metrics and `GET /api/metrics` (turn latency p50/p95, noise overhead, interruptions, token usage, configurable cost).

@@ -175,20 +175,24 @@ def test_stale_or_incompatible_index_detection(tmp_path: Path, monkeypatch: pyte
         _clear_settings_cache()
 
 
+@pytest.mark.vertex_integration
 def test_persisted_repo_index_is_real_vertex_gemini_embedding():
     """Verify the persisted data/embeddings.npz uses real 3072-dim gemini-embedding-001 when available."""
     import os
+
+    if os.getenv("CI") == "true":
+        pytest.skip("Skipped in CI: Vertex AI integration test requires authenticated Vertex credentials and persisted index.")
 
     settings = get_settings()
     emb_path = settings.resolve_path(settings.embeddings_path)
     info_path = info_path_for(emb_path)
     if not emb_path.exists() or not info_path.exists():
-        pytest.skip("Persisted embeddings index not present in clean checkout / CI.")
+        pytest.skip("Skipped: persisted embeddings index not present (Vertex AI integration not verified).")
 
     vecs = np.load(str(emb_path))["vectors"]
     info = json.loads(info_path.read_text(encoding="utf-8"))
-    if os.getenv("CI") == "true" or info.get("backend") == "local_hash_fallback":
-        pytest.skip("Vertex AI embeddings index not available in offline/CI environment.")
+    if info.get("backend") == "local_hash_fallback":
+        pytest.skip("Skipped: persisted index uses local_hash_fallback, not Vertex AI embeddings (Vertex AI integration not verified).")
 
     assert info["backend"] == "vertex_gemini_embedding"
     assert info["model_id"] == "gemini-embedding-001"

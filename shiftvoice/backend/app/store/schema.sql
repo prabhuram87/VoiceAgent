@@ -77,7 +77,15 @@ CREATE TABLE IF NOT EXISTS pending_actions (
     args_hash TEXT NOT NULL,
     readback TEXT NOT NULL,
     created_at REAL NOT NULL,
-    expires_at REAL NOT NULL
+    expires_at REAL NOT NULL,
+    status TEXT NOT NULL DEFAULT 'PENDING',
+    processing_started_at REAL,
+    lease_expires_at REAL,
+    completed_at REAL,
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    idempotency_key TEXT,
+    result_json TEXT,
+    error_text TEXT
 );
 
 CREATE TABLE IF NOT EXISTS session_action_counts (

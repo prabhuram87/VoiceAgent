@@ -2,21 +2,29 @@
 
 from __future__ import annotations
 
+import hashlib
 import uuid
-from typing import Any
+from typing import Any, Optional
 
 from backend.app.store.db import get_connection, utc_now_iso
 
 
-def log_handover(record: dict[str, Any]) -> dict[str, Any]:
+def log_handover(
+    record: dict[str, Any],
+    idempotency_key: Optional[str] = None,
+) -> dict[str, Any]:
     """Persist a structured shift handover record in SQLite."""
     rec = record.get("record", record) if "record" in record and isinstance(record["record"], dict) else record
-    handover_id = f"HND-{uuid.uuid4().hex[:6].upper()}"
+    if idempotency_key:
+        digest = hashlib.sha256(f"log_handover:{idempotency_key}".encode("utf-8")).hexdigest()[:8].upper()
+        handover_id = f"HND-{digest}"
+    else:
+        handover_id = f"HND-{uuid.uuid4().hex[:6].upper()}"
     conn = get_connection()
     try:
         conn.execute(
             """
-            INSERT INTO handovers
+            INSERT OR IGNORE INTO handovers
             (id, shift, area, equipment_id, issue, action_taken, open_risk, follow_up_due, owner, severity, status, created_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)
             """,

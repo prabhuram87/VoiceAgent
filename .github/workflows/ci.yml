@@ -25,7 +25,6 @@ jobs:
       - name: Set up Node.js 20
         uses: actions/setup-node@v4
         with:
-          python-version: "20"
           node-version: "20"
 
       - name: Install dependencies
@@ -39,7 +38,7 @@ jobs:
       - name: Run unit and integration tests
         env:
           GOOGLE_GENAI_USE_VERTEXAI: "false"
-        run: python -m pytest -v
+        run: python -m pytest -v -m "not vertex_integration"
 
       - name: Run deterministic component evaluation
         env:
