@@ -170,6 +170,14 @@ class ActionGuard:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS session_action_counts (
+                    session_id TEXT PRIMARY KEY,
+                    action_count INTEGER NOT NULL DEFAULT 0
+                )
+                """
+            )
             conn.commit()
         finally:
             conn.close()
@@ -270,25 +278,6 @@ class ActionGuard:
     ) -> dict[str, Any]:
         settings = get_settings()
         now = time.time()
-        with self._lock:
-            self._prune_expired_locked(now)
-            count = self._session_action_counts.get(session_id, 0)
-            pending_for_session = sum(
-                1 for p in self._pending.values() if p.session_id == session_id
-            )
-            if count + pending_for_session >= settings.max_actions_per_session:
-                err = (
-                    f"Rate limit exceeded: max {settings.max_actions_per_session} "
-                    f"write actions/proposals per session."
-                )
-                rate_limited = True
-            else:
-                err = ""
-                rate_limited = False
-
-        if rate_limited:
-            log_audit(session_id, "propose_rejected", tool_name=tool_name, payload=args, confirmed=False, result={"error": err})
-            return {"accepted": False, "error": err}
 
         validation_err = validate_write_args(tool_name, args)
         if validation_err:
@@ -309,9 +298,60 @@ class ActionGuard:
             created_at=now,
             expires_at=now + settings.confirmation_ttl_seconds,
         )
+
+        self._ensure_pending_table()
         with self._lock:
-            self._pending[pending_id] = pending
-            self._save_pending_db(pending)
+            conn = get_connection()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("DELETE FROM pending_actions WHERE expires_at < ?", (now,))
+                row_cnt = conn.execute(
+                    "SELECT action_count FROM session_action_counts WHERE session_id = ?",
+                    (session_id,),
+                ).fetchone()
+                executed_count = int(row_cnt["action_count"]) if row_cnt else 0
+                pending_for_session = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM pending_actions WHERE session_id = ?",
+                        (session_id,),
+                    ).fetchone()[0]
+                )
+                if executed_count + pending_for_session >= settings.max_actions_per_session:
+                    conn.rollback()
+                    err = (
+                        f"Rate limit exceeded: max {settings.max_actions_per_session} "
+                        f"write actions/proposals per session."
+                    )
+                    rate_limited = True
+                else:
+                    conn.execute(
+                        """
+                        INSERT INTO pending_actions
+                        (pending_id, session_id, tool_name, args_json, args_hash, readback, created_at, expires_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            pending.pending_id,
+                            pending.session_id,
+                            pending.tool_name,
+                            json.dumps(pending.args, sort_keys=True, ensure_ascii=False),
+                            pending.args_hash,
+                            pending.readback,
+                            pending.created_at,
+                            pending.expires_at,
+                        ),
+                    )
+                    conn.commit()
+                    self._pending[pending_id] = pending
+                    rate_limited = False
+                    err = ""
+            finally:
+                conn.close()
+
+        if rate_limited:
+            log_audit(session_id, "propose_rejected", tool_name=tool_name, payload=args, confirmed=False, result={"error": err})
+            return {"accepted": False, "error": err}
+
         log_audit(session_id, "propose_action", tool_name=tool_name, payload=normalized_args, result={"pending_id": pending_id})
         return {
             "accepted": True,
@@ -331,70 +371,143 @@ class ActionGuard:
     ) -> dict[str, Any]:
         settings = get_settings()
         now = time.time()
+        self._ensure_pending_table()
+
+        pending: Optional[PendingAction] = None
+        outcome = "not_found"
+        err = ""
 
         with self._lock:
-            self._prune_expired_locked(now, exclude_id=pending_id)
-            pending = self._pending.get(pending_id) or self._load_pending_db(pending_id)
-            if pending is None:
-                outcome = "not_found"
-                err = f"Pending action '{pending_id}' not found."
-            elif pending.session_id != session_id:
-                outcome = "session_mismatch"
-                err = "Session mismatch for pending action."
-            elif now > pending.expires_at:
-                self._pending.pop(pending_id, None)
-                self._delete_pending_db(pending_id)
-                ttl = max(1, int(round(pending.expires_at - pending.created_at)))
-                outcome = "expired"
-                err = f"Pending action expired ({ttl}s timeout). Please propose again."
-            else:
-                current_hash = compute_args_hash(pending.tool_name, pending.args)
-                if current_hash != pending.args_hash or (expected_hash is not None and expected_hash != pending.args_hash):
+            conn = get_connection()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    "DELETE FROM pending_actions WHERE expires_at < ? AND pending_id != ?",
+                    (now, pending_id),
+                )
+                row = conn.execute(
+                    "SELECT * FROM pending_actions WHERE pending_id = ?",
+                    (pending_id,),
+                ).fetchone()
+                if row is None:
+                    conn.commit()
                     self._pending.pop(pending_id, None)
-                    self._delete_pending_db(pending_id)
-                    outcome = "hash_mismatch"
-                    err = "Action hash mismatch; execution blocked."
+                    outcome = "not_found"
+                    err = f"Pending action '{pending_id}' not found."
                 else:
-                    # Atomically remove pending action before releasing lock so it executes at most once.
-                    self._pending.pop(pending_id, None)
-                    self._delete_pending_db(pending_id)
-                    if not user_confirmed:
-                        outcome = "cancelled"
-                        err = ""
+                    pending = PendingAction(
+                        pending_id=row["pending_id"],
+                        session_id=row["session_id"],
+                        tool_name=row["tool_name"],
+                        args=json.loads(row["args_json"]),
+                        args_hash=row["args_hash"],
+                        readback=row["readback"],
+                        created_at=float(row["created_at"]),
+                        expires_at=float(row["expires_at"]),
+                    )
+                    mem_pending = self._pending.get(pending_id)
+                    effective_expires = (
+                        min(pending.expires_at, mem_pending.expires_at)
+                        if mem_pending is not None
+                        else pending.expires_at
+                    )
+                    if pending.session_id != session_id:
+                        conn.commit()
+                        outcome = "session_mismatch"
+                        err = "Session mismatch for pending action."
+                    elif now > effective_expires:
+                        conn.execute("DELETE FROM pending_actions WHERE pending_id = ?", (pending_id,))
+                        conn.commit()
+                        self._pending.pop(pending_id, None)
+                        ttl = max(1, int(round(effective_expires - pending.created_at)))
+                        outcome = "expired"
+                        err = f"Pending action expired ({ttl}s timeout). Please propose again."
                     else:
-                        count = self._session_action_counts.get(session_id, 0)
-                        if count >= settings.max_actions_per_session:
-                            outcome = "rate_limited"
-                            err = f"Rate limit exceeded: max {settings.max_actions_per_session} write actions per session."
+                        current_hash = compute_args_hash(pending.tool_name, pending.args)
+                        if current_hash != pending.args_hash or (expected_hash is not None and expected_hash != pending.args_hash):
+                            conn.execute("DELETE FROM pending_actions WHERE pending_id = ?", (pending_id,))
+                            conn.commit()
+                            self._pending.pop(pending_id, None)
+                            outcome = "hash_mismatch"
+                            err = "Action hash mismatch; execution blocked."
+                        elif not user_confirmed:
+                            cur = conn.execute(
+                                "DELETE FROM pending_actions WHERE pending_id = ? AND session_id = ?",
+                                (pending_id, session_id),
+                            )
+                            conn.commit()
+                            self._pending.pop(pending_id, None)
+                            outcome = "cancelled" if cur.rowcount == 1 else "not_found"
+                            if outcome == "not_found":
+                                err = f"Pending action '{pending_id}' not found."
                         else:
-                            self._session_action_counts[session_id] = count + 1
-                            outcome = "execute"
-                            err = ""
+                            row_cnt = conn.execute(
+                                "SELECT action_count FROM session_action_counts WHERE session_id = ?",
+                                (session_id,),
+                            ).fetchone()
+                            count = int(row_cnt["action_count"]) if row_cnt else 0
+                            if count >= settings.max_actions_per_session:
+                                conn.commit()
+                                outcome = "rate_limited"
+                                err = f"Rate limit exceeded: max {settings.max_actions_per_session} write actions per session."
+                            else:
+                                cur = conn.execute(
+                                    "DELETE FROM pending_actions WHERE pending_id = ? AND session_id = ?",
+                                    (pending_id, session_id),
+                                )
+                                if cur.rowcount != 1:
+                                    conn.commit()
+                                    self._pending.pop(pending_id, None)
+                                    outcome = "not_found"
+                                    err = f"Pending action '{pending_id}' not found."
+                                else:
+                                    conn.execute(
+                                        """
+                                        INSERT INTO session_action_counts (session_id, action_count)
+                                        VALUES (?, 1)
+                                        ON CONFLICT(session_id) DO UPDATE SET action_count = action_count + 1
+                                        """,
+                                        (session_id,),
+                                    )
+                                    conn.commit()
+                                    self._pending.pop(pending_id, None)
+                                    outcome = "execute"
+            finally:
+                conn.close()
 
         if outcome == "not_found":
             log_audit(session_id, "confirm_rejected", payload={"pending_id": pending_id}, confirmed=False, result={"error": err})
             return {"executed": False, "error": err}
         if outcome == "session_mismatch":
-            log_audit(session_id, "confirm_rejected", tool_name=pending.tool_name, payload={"pending_id": pending_id}, confirmed=False, result={"error": err})
+            log_audit(session_id, "confirm_rejected", tool_name=pending.tool_name if pending else None, payload={"pending_id": pending_id}, confirmed=False, result={"error": err})
             return {"executed": False, "error": err}
         if outcome == "expired":
-            log_audit(session_id, "confirm_expired", tool_name=pending.tool_name, payload={"pending_id": pending_id}, confirmed=False, result={"error": err})
+            log_audit(session_id, "confirm_expired", tool_name=pending.tool_name if pending else None, payload={"pending_id": pending_id}, confirmed=False, result={"error": err})
             return {"executed": False, "error": err}
         if outcome == "hash_mismatch":
-            log_audit(session_id, "confirm_hash_mismatch", tool_name=pending.tool_name, payload={"pending_id": pending_id}, confirmed=False, result={"error": err})
+            log_audit(session_id, "confirm_hash_mismatch", tool_name=pending.tool_name if pending else None, payload={"pending_id": pending_id}, confirmed=False, result={"error": err})
             return {"executed": False, "error": err}
         if outcome == "rate_limited":
-            log_audit(session_id, "confirm_rejected", tool_name=pending.tool_name, payload={"pending_id": pending_id}, confirmed=False, result={"error": err})
+            log_audit(session_id, "confirm_rejected", tool_name=pending.tool_name if pending else None, payload={"pending_id": pending_id}, confirmed=False, result={"error": err})
             return {"executed": False, "error": err}
         if outcome == "cancelled":
+            assert pending is not None
             log_audit(session_id, "confirm_cancelled", tool_name=pending.tool_name, payload=pending.args, confirmed=False, result={"cancelled": True})
             return {"executed": False, "cancelled": True, "message": "Action cancelled by user."}
 
+        assert pending is not None
         try:
             result = executor(pending.tool_name, pending.args)
         except Exception:
-            with self._lock:
-                self._session_action_counts[session_id] = max(0, self._session_action_counts.get(session_id, 1) - 1)
+            conn = get_connection()
+            try:
+                conn.execute(
+                    "UPDATE session_action_counts SET action_count = MAX(0, action_count - 1) WHERE session_id = ?",
+                    (session_id,),
+                )
+                conn.commit()
+            finally:
+                conn.close()
             raise
         log_audit(session_id, "confirm_executed", tool_name=pending.tool_name, payload=pending.args, confirmed=True, result=result)
         return {"executed": True, "tool": pending.tool_name, "result": result}

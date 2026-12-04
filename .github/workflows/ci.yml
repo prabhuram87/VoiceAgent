@@ -37,7 +37,11 @@ jobs:
         run: node --check frontend/app.js
 
       - name: Run unit and integration tests
+        env:
+          GOOGLE_GENAI_USE_VERTEXAI: "false"
         run: python -m pytest -v
 
       - name: Run deterministic component evaluation
+        env:
+          GOOGLE_GENAI_USE_VERTEXAI: "false"
         run: PYTHONPATH=. python -m eval.run_eval --component-only

@@ -73,6 +73,36 @@ def test_pending_actions_persist_in_sqlite_across_guard_instances():
     assert res["result"]["notice_id"] == "SAF-PERSIST"
 
 
+def test_concurrent_confirmation_across_two_guard_instances_executes_once():
+    from concurrent.futures import ThreadPoolExecutor
+
+    seed_database()
+    guard1 = ActionGuard()
+    guard2 = ActionGuard()
+    prop = guard1.propose_action(
+        "sess-race",
+        "flag_safety_issue",
+        {"equipment_id": "SEN-L3-019", "description": "Concurrent multi-instance test"},
+    )
+    assert prop["accepted"] is True
+
+    calls = []
+
+    def exec_fn(t, a):
+        calls.append((t, a))
+        return {"notice_id": "SAF-ONCE"}
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(guard1.confirm_action, "sess-race", prop["pending_id"], True, exec_fn)
+        f2 = pool.submit(guard2.confirm_action, "sess-race", prop["pending_id"], True, exec_fn)
+        r1 = f1.result()
+        r2 = f2.result()
+
+    executed_count = int(bool(r1.get("executed"))) + int(bool(r2.get("executed")))
+    assert executed_count == 1
+    assert len(calls) == 1
+
+
 def test_noise_suppressor_reports_spectral_gate_and_filters_audio():
     assert get_noise_backend_name("off") == "off"
     assert get_noise_backend_name("rnnoise") == "spectral-gate"

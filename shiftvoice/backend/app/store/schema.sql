@@ -79,3 +79,8 @@ CREATE TABLE IF NOT EXISTS pending_actions (
     created_at REAL NOT NULL,
     expires_at REAL NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS session_action_counts (
+    session_id TEXT PRIMARY KEY,
+    action_count INTEGER NOT NULL DEFAULT 0
+);
