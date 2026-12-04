@@ -25,7 +25,7 @@ from backend.app.auth import (
     validate_cors_origins,
     verify_ws_ticket,
 )
-from backend.app.cmms import reconcile_stale_outbox
+from backend.app.cmms import ensure_outbox_table, reconcile_stale_outbox
 from backend.app.config import ROOT_DIR, get_settings, validate_cmms_config
 from backend.app.flow import FlowStateMachine, Phase
 from backend.app.guard import get_action_guard
@@ -33,6 +33,7 @@ from backend.app.live_session import LiveSessionManager
 from backend.app.metrics import get_aggregate_metrics, get_session_metrics
 from backend.app.store.db import get_connection, log_audit
 from backend.app.store.seed import seed_database
+from backend.app.store.storage import get_storage_backend
 from backend.app.tools.lookup_equipment import get_glossary_resolver
 from backend.app.tools.registry import (
     dispatch_tool_call,
@@ -61,6 +62,7 @@ async def lifespan(app: FastAPI):
     counts = seed_database()
     reconciled = get_action_guard().reconcile_stale_actions()
     reconciled_outbox = reconcile_stale_outbox()
+    expired_sessions = get_storage_backend().expire_stale_sessions()
     if reconciled:
         logger.warning(
             "Reconciled %d stale PROCESSING action(s) on startup: %s",
@@ -81,6 +83,13 @@ async def lifespan(app: FastAPI):
         len(reconciled_outbox),
     )
     yield
+    # Graceful shutdown: stop active WebSocket live sessions cleanly
+    for sid, (mgr, _) in list(_active_sessions.items()):
+        try:
+            mgr._running = False
+        except Exception:
+            pass
+    _active_sessions.clear()
 
 
 app = FastAPI(title="ShiftVoice", version="0.1.0", lifespan=lifespan)
@@ -124,6 +133,10 @@ def _assert_session_owner(session_id: Optional[str], principal: str) -> None:
     if not session_id:
         return
     owner = _session_owners.get(session_id)
+    if owner is None:
+        persisted = get_storage_backend().get_session(session_id)
+        if persisted is not None:
+            owner = persisted.get("owner_principal")
     if owner is not None and owner != principal:
         raise HTTPException(
             status_code=403,
@@ -165,6 +178,70 @@ async def health() -> JSONResponse:
             "cmms_mode": s.cmms_mode or "unconfigured",
             "auth_required": bool(s.demo_access_token),
         }
+    )
+
+
+@app.get("/health/live")
+async def health_live() -> JSONResponse:
+    """Liveness probe for Cloud Run."""
+    return JSONResponse({"status": "alive", "service": "shiftvoice"})
+
+
+@app.get("/health/ready")
+async def health_ready() -> JSONResponse:
+    """Readiness probe validating DB, outbox, search index, and config without exposing secrets."""
+    s = get_settings()
+    checks: dict[str, bool] = {
+        "auth_config": False,
+        "cmms_config": False,
+        "database": False,
+        "outbox": False,
+        "search_index": False,
+    }
+    try:
+        validate_auth_config(s)
+        checks["auth_config"] = True
+    except Exception:
+        checks["auth_config"] = False
+
+    try:
+        validate_cmms_config(s)
+        checks["cmms_config"] = True
+    except Exception:
+        checks["cmms_config"] = False
+
+    try:
+        conn = get_connection()
+        try:
+            conn.execute("SELECT 1").fetchone()
+            checks["database"] = True
+            ensure_outbox_table()
+            conn.execute("SELECT 1 FROM cmms_outbox LIMIT 1").fetchone()
+            checks["outbox"] = True
+        finally:
+            conn.close()
+    except Exception:
+        pass
+
+    try:
+        backend = get_search_backend()
+        checks["search_index"] = len(getattr(backend, "meta", [])) > 0
+    except Exception:
+        checks["search_index"] = False
+
+    ready = all(checks.values())
+    status_code = 200 if ready else 503
+    return JSONResponse(
+        status_code=status_code,
+        content={
+            "status": "ready" if ready else "not_ready",
+            "service": "shiftvoice",
+            "cmms_mode": s.cmms_mode or "unconfigured",
+            "noise_backend": get_noise_backend_name(
+                s.noise_filter, sample_rate=s.input_sample_rate
+            ),
+            "checks": checks,
+        },
     )
 
 
@@ -254,6 +331,13 @@ async def api_phase(
         flow.transition(target, force=True)
         if req.listener_lang:
             flow.listener_lang = req.listener_lang
+        get_storage_backend().upsert_session(
+            req.session_id,
+            principal,
+            phase=flow.phase.value,
+            listener_lang=flow.listener_lang,
+            ttl_seconds=get_settings().session_ttl_seconds,
+        )
         await mgr.update_system_instruction(flow.build_system_instruction())
         await mgr.send_json({"type": "phase_changed", "phase": flow.phase.value})
         return JSONResponse({"phase": flow.phase.value, "session_id": req.session_id})
@@ -395,6 +479,13 @@ async def ws_voice(
             flow=flow,
         )
         if flow.phase != prev_phase and mgr is not None:
+            get_storage_backend().upsert_session(
+                session_id,
+                principal,
+                phase=flow.phase.value,
+                listener_lang=flow.listener_lang,
+                ttl_seconds=s.session_ttl_seconds,
+            )
             await mgr.update_system_instruction(flow.build_system_instruction())
             await mgr.send_json({"type": "phase_changed", "phase": flow.phase.value})
         return result
@@ -411,6 +502,13 @@ async def ws_voice(
     )
     _active_sessions[mgr.session_id] = (mgr, flow)
     _session_owners[mgr.session_id] = principal
+    get_storage_backend().upsert_session(
+        mgr.session_id,
+        principal,
+        phase=flow.phase.value,
+        listener_lang=flow.listener_lang,
+        ttl_seconds=s.session_ttl_seconds,
+    )
     try:
         await mgr.run()
     finally:

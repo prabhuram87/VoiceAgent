@@ -69,6 +69,16 @@ CREATE TABLE IF NOT EXISTS audit_log (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS sessions (
+    session_id TEXT PRIMARY KEY,
+    owner_principal TEXT NOT NULL,
+    phase TEXT NOT NULL DEFAULT 'IDLE',
+    listener_lang TEXT NOT NULL DEFAULT 'hi-en',
+    pending_id TEXT,
+    updated_at REAL NOT NULL,
+    expires_at REAL NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS pending_actions (
     pending_id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,
