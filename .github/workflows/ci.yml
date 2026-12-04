@@ -43,11 +43,13 @@ jobs:
         run: |
           python -m pytest -v -m "not vertex_integration" --junitxml=ci-junit.xml
 
-      - name: Run deterministic component evaluation (offline fallback)
+      - name: Run deterministic component & field benchmarks (offline fallback)
         env:
           GOOGLE_GENAI_USE_VERTEXAI: "false"
         run: |
           PYTHONPATH=. python -m eval.run_eval --component-only
+          PYTHONPATH=. python -m eval.vernacular_benchmark --offline
+          PYTHONPATH=. python -m eval.field_benchmark --offline
 
       - name: Publish CI summary
         if: always()

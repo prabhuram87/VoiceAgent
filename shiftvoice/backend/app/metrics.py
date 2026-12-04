@@ -14,12 +14,18 @@ from backend.app.config import get_settings
 @dataclass
 class MetricsCollector:
     latencies_ms: list[float] = field(default_factory=list)
+    tool_latencies_ms: list[float] = field(default_factory=list)
+    retrieval_latencies_ms: list[float] = field(default_factory=list)
     noise_overheads_ms: list[float] = field(default_factory=list)
     interruptions: int = 0
     tool_calls: int = 0
     confirmations: int = 0
     rejections: int = 0
     not_found_refusals: int = 0
+    transcript_turns: int = 0
+    transcript_corrections: int = 0
+    errors: int = 0
+    last_cmms_status: str = "idle"
     tokens_in: int = 0
     tokens_out: int = 0
     audio_tokens_in: int = 0
@@ -27,6 +33,28 @@ class MetricsCollector:
 
     def record_latency(self, latency_ms: float) -> None:
         self.latencies_ms.append(round(float(latency_ms), 2))
+
+    def record_tool_latency(self, latency_ms: float) -> None:
+        self.tool_latencies_ms.append(round(float(latency_ms), 2))
+
+    def record_retrieval_latency(self, latency_ms: float) -> None:
+        self.retrieval_latencies_ms.append(round(float(latency_ms), 2))
+
+    def record_transcript(
+        self,
+        raw_text: str = "",
+        normalized_text: str = "",
+        corrections: list[dict[str, Any]] | None = None,
+    ) -> None:
+        self.transcript_turns += 1
+        if corrections:
+            self.transcript_corrections += len(corrections)
+
+    def record_error(self) -> None:
+        self.errors += 1
+
+    def record_cmms_status(self, status: str) -> None:
+        self.last_cmms_status = str(status)
 
     def record_noise_latency(self, ms: float) -> None:
         self.noise_overheads_ms.append(round(float(ms), 3))
@@ -69,17 +97,25 @@ class MetricsCollector:
         noise_avg = (
             round(float(np.mean(self.noise_overheads_ms)), 3) if self.noise_overheads_ms else 0.0
         )
+        last_tool = self.tool_latencies_ms[-1] if self.tool_latencies_ms else None
+        last_retrieval = self.retrieval_latencies_ms[-1] if self.retrieval_latencies_ms else None
         return {
             "turns": len(self.latencies_ms),
             "last_latency_ms": last,
             "p50_latency_ms": p50,
             "p95_latency_ms": p95,
+            "last_tool_latency_ms": last_tool,
+            "last_retrieval_latency_ms": last_retrieval,
             "noise_overhead_ms": noise_avg,
             "interruptions": self.interruptions,
             "tool_calls": self.tool_calls,
             "confirmations": self.confirmations,
             "rejections": self.rejections,
             "not_found_refusals": self.not_found_refusals,
+            "transcript_turns": self.transcript_turns,
+            "transcript_corrections": self.transcript_corrections,
+            "errors": self.errors,
+            "last_cmms_status": self.last_cmms_status,
             "tokens_in": self.tokens_in,
             "tokens_out": self.tokens_out,
             "estimated_cost_usd": self.estimated_cost_usd(),

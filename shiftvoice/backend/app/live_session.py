@@ -28,6 +28,7 @@ from fastapi import WebSocket, WebSocketDisconnect
 from google import genai
 from google.genai import types
 
+from backend.app.asr_normalizer import normalize_transcript
 from backend.app.config import get_settings
 
 logger = logging.getLogger("shiftvoice.live")
@@ -313,10 +314,21 @@ class LiveSessionManager:
                 if in_tr and getattr(in_tr, "text", None):
                     if self._turn_speech_end_ts is None:
                         self._turn_speech_end_ts = self._last_audio_in_ts or time.perf_counter()
+                    norm = normalize_transcript(in_tr.text)
+                    if self.metrics and hasattr(self.metrics, "record_transcript"):
+                        self.metrics.record_transcript(
+                            raw_text=norm.raw_text,
+                            normalized_text=norm.normalized_text,
+                            corrections=norm.corrections,
+                        )
                     await self.send_json({
                         "type": "transcript",
                         "speaker": "user",
                         "text": in_tr.text,
+                        "raw_text": norm.raw_text,
+                        "normalized_text": norm.normalized_text,
+                        "corrections": norm.corrections,
+                        "ambiguous_candidates": norm.ambiguous_candidates,
                         "finished": bool(getattr(in_tr, "finished", False)),
                     })
 
