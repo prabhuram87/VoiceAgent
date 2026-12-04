@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ShiftVoice — Operator Sign In</title>
+  <link rel="stylesheet" href="/styles.css" />
+  <style>
+    .login-wrap {
+      flex: 1;
+      display: grid;
+      place-items: center;
+      padding: 24px 16px;
+    }
+    .login-card {
+      width: 100%;
+      max-width: 420px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+    }
+    .login-head {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .field label {
+      font-size: 0.78rem;
+      font-weight: 600;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .field input, .field select {
+      width: 100%;
+      cursor: text;
+    }
+    .field select { cursor: pointer; }
+    .login-error {
+      display: none;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: #450a0a;
+      border: 1px solid var(--danger);
+      color: #fecaca;
+      font-size: 0.84rem;
+    }
+    .login-note {
+      font-size: 0.78rem;
+      color: var(--muted);
+      line-height: 1.4;
+    }
+  </style>
+</head>
+<body>
+  <main class="login-wrap">
+    <form id="login-form" class="login-card">
+      <div class="login-head">
+        <div class="brand-mark" aria-hidden="true">SV</div>
+        <div>
+          <div class="brand-title">ShiftVoice Sign In</div>
+          <div class="brand-sub">Packaging Line 3 · Voice Shift Handover</div>
+        </div>
+      </div>
+
+      <div id="login-error" class="login-error" role="alert"></div>
+
+      <div class="field">
+        <label for="operator-name">Technician Name / ID</label>
+        <input id="operator-name" type="text" value="Ramesh (Line 3)" required />
+      </div>
+
+      <div class="field">
+        <label for="shift-role">Shift Role</label>
+        <select id="shift-role">
+          <option value="CAPTURE">Outgoing Technician (Handover Capture)</option>
+          <option value="BRIEF">Incoming Technician (Shift Briefing)</option>
+          <option value="QUERY">Maintenance Support (Troubleshooting)</option>
+        </select>
+      </div>
+
+      <div class="field">
+        <label for="pref-lang">Preferred Language</label>
+        <select id="pref-lang">
+          <option value="hi-en">Hinglish (Hindi + English)</option>
+          <option value="ta-en">Tanglish (Tamil + English)</option>
+          <option value="en">English</option>
+        </select>
+      </div>
+
+      <div class="field" id="token-field">
+        <label for="access-token">Access Token</label>
+        <input id="access-token" type="password" placeholder="Enter plant access token" autocomplete="current-password" />
+      </div>
+
+      <button id="login-submit" class="primary" type="submit">Enter Shop-Floor HUD</button>
+
+      <div id="auth-mode-note" class="login-note">
+        Checking server authentication policy...
+      </div>
+    </form>
+  </main>
+
+  <script>
+    (async () => {
+      const form = document.getElementById("login-form");
+      const errBox = document.getElementById("login-error");
+      const tokenField = document.getElementById("token-field");
+      const tokenInput = document.getElementById("access-token");
+      const note = document.getElementById("auth-mode-note");
+      let authRequired = false;
+
+      try {
+        const res = await fetch("/health");
+        if (res.ok) {
+          const h = await res.json();
+          authRequired = Boolean(h.auth_required);
+          if (authRequired) {
+            tokenInput.required = true;
+            note.textContent = "Production auth is enabled. Enter your ShiftVoice access token to obtain a short-lived WebSocket ticket.";
+          } else {
+            tokenField.style.display = "none";
+            note.textContent = "Development mode: no access token required. Select your shift role and language to continue.";
+          }
+        }
+      } catch (_) {
+        note.textContent = "Unable to reach /health; token will be verified on sign-in.";
+      }
+
+      form.onsubmit = async (e) => {
+        e.preventDefault();
+        errBox.style.display = "none";
+        const token = tokenInput.value.trim();
+
+        if (authRequired) {
+          const check = await fetch("/api/metrics", {
+            headers: token ? { Authorization: `Bearer ${token}` } : {},
+          });
+          if (!check.ok) {
+            errBox.textContent = "Invalid or missing access token (401 Unauthorized).";
+            errBox.style.display = "block";
+            return;
+          }
+        }
+
+        try {
+          if (token) localStorage.setItem("shiftvoice_token", token);
+          else localStorage.removeItem("shiftvoice_token");
+          localStorage.setItem("shiftvoice_operator", document.getElementById("operator-name").value.trim() || "Technician");
+          localStorage.setItem("shiftvoice_role", document.getElementById("shift-role").value);
+          localStorage.setItem("shiftvoice_lang", document.getElementById("pref-lang").value);
+        } catch (_) {}
+        window.location.href = "/";
+      };
+    })();
+  </script>
+</body>
+</html>

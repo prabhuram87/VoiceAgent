@@ -31,7 +31,14 @@ class Settings(BaseSettings):
     max_actions_per_session: int = 10
     confirmation_ttl_seconds: int = 120
     action_lease_seconds: int = 30
+    environment: str = "development"
+    allow_dev_auth_bypass: bool = False
     demo_access_token: str = ""
+    ws_ticket_secret: str = ""
+    ws_ticket_ttl_seconds: int = 30
+    max_request_bytes: int = 65536
+    api_rate_limit_per_min: int = 120
+    ws_rate_limit_per_min: int = 20
     cors_allowed_origins: str = "http://localhost:8080,http://localhost:8081,https://shiftvoice-929502934701.us-central1.run.app"
     db_path: str = "data/shiftvoice.db"
     embeddings_path: str = "data/embeddings.npz"

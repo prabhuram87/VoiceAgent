@@ -13,6 +13,8 @@
   let currentSessionId = null;
   let userInitiatedDisconnect = false;
   let preserveMicOnClose = false;
+  let authRequired = false;
+  let wsConnecting = false;
   let reconnectAttempts = 0;
   let reconnectTimer = null;
   const MAX_RECONNECT_DELAY_MS = 16000;
@@ -162,9 +164,45 @@
     for (const p of passages) {
       const box = document.createElement("div");
       box.className = "item-box";
-      box.innerHTML = `<button class="citation-link" type="button">${p.source}#${p.section}</button> (score: ${p.score?.toFixed(2) ?? "?"})<div>${p.text}</div>`;
+      const isSafety = /SAF-01|safety|bypass|loto/i.test(`${p.source} ${p.text}`);
+      const safetyTag = isSafety ? '<span class="badge safety">SAFETY CRITICAL</span>' : "";
+      box.innerHTML = `<div class="citation-head"><button class="citation-link" type="button">${p.source}#${p.section}</button><span>${safetyTag} (${p.score?.toFixed(2) ?? "?"})</span></div><div>${p.text}</div>`;
       el.appendChild(box);
     }
+  }
+
+  async function refreshFloorState() {
+    try {
+      const res = await fetch("/api/floor-state", { headers: authHeaders() });
+      if (!res.ok) return;
+      const data = await res.json();
+      const countEl = $("committed-count");
+      if (countEl && data.committed_mutations != null) {
+        countEl.textContent = String(data.committed_mutations);
+      }
+      const grid = $("floor-equipment-grid");
+      if (grid && Array.isArray(data.equipment)) {
+        grid.innerHTML = "";
+        for (const eq of data.equipment) {
+          const st = String(eq.status || "running").toLowerCase();
+          const card = document.createElement("div");
+          card.className = `equip-card ${st}`;
+          card.innerHTML = `<div class="equip-top"><span class="mono">${eq.id}</span><span class="badge ${st}">${eq.status}</span></div><div class="equip-name" title="${eq.name}">${eq.name}</div><div class="equip-area">${eq.area}</div>`;
+          grid.appendChild(card);
+        }
+      }
+      const stockEl = $("stock-list");
+      if (stockEl && Array.isArray(data.stock)) {
+        stockEl.innerHTML = "";
+        for (const item of data.stock) {
+          const row = document.createElement("div");
+          row.className = "stock-row";
+          const qtyClass = Number(item.qty) <= 0 ? "zero" : "ok";
+          row.innerHTML = `<span><span class="mono">${item.part_id}</span> · Bin ${item.bin}</span><span class="stock-qty ${qtyClass}">Avail: ${item.qty}</span>`;
+          stockEl.appendChild(row);
+        }
+      }
+    } catch (_) {}
   }
 
   const SEVERITY_ORDER = { critical: 0, high: 1, medium: 2, low: 3 };
@@ -225,9 +263,16 @@
       if (backend !== "off") {
         serverNoiseBackend = backend;
       }
+      authRequired = Boolean(data.auth_required);
       if (data.auth_required && authTokenInput) {
         authTokenInput.style.display = "inline-block";
         if (!authTokenInput.value) authTokenInput.value = getAuthToken();
+        const logoutBtn = $("logout-btn");
+        const loginLink = $("login-link");
+        if (getAuthToken()) {
+          if (logoutBtn) logoutBtn.style.display = "inline-block";
+          if (loginLink) loginLink.style.display = "none";
+        }
       }
       noiseMode = filter === "off" ? "off" : serverNoiseBackend;
       updateNoiseButtonUI();
@@ -300,6 +345,14 @@
         const flushMs = flushAudioPlayback();
         const flushEl = $("m-flush");
         if (flushEl) flushEl.textContent = `${flushMs} ms`;
+        const lastMsg = transcriptList.lastElementChild;
+        if (lastMsg && lastMsg.dataset.speaker === "agent") {
+          lastMsg.classList.add("interrupted");
+          const meta = lastMsg.querySelector(".meta");
+          if (meta && !meta.querySelector(".badge")) {
+            meta.insertAdjacentHTML("beforeend", ' <span class="badge critical">INTERRUPTED</span>');
+          }
+        }
         finalizeTranscript("agent");
         refreshMetrics();
         break;
@@ -313,10 +366,13 @@
         finalizeTranscript("agent");
         refreshMetrics();
         break;
-      case "latency":
+      case "latency": {
         $("m-last").textContent = `${msg.latency_ms} ms`;
+        const hudLat = $("hud-first-audio");
+        if (hudLat) hudLat.textContent = `${Math.round(msg.latency_ms)} ms`;
         refreshMetrics();
         break;
+      }
       case "phase_changed":
         phasePill.textContent = msg.phase;
         phaseSelect.value = msg.phase;
@@ -356,16 +412,46 @@
     }
   }
 
-  function openWs() {
-    if (ws && (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN)) {
+  async function openWs() {
+    if (wsConnecting || (ws && (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN))) {
       return;
     }
     userInitiatedDisconnect = false;
     const proto = location.protocol === "https:" ? "wss" : "ws";
     const lang = langSelect.value;
     const tok = getAuthToken();
-    const tokenParam = tok ? `&token=${encodeURIComponent(tok)}` : "";
-    ws = new WebSocket(`${proto}://${location.host}/ws/voice?lang=${encodeURIComponent(lang)}&ptt=${pttMode}${tokenParam}`);
+    let ticketParam = "";
+    if (authRequired || tok) {
+      wsConnecting = true;
+      try {
+        const res = await fetch("/api/ws-ticket", {
+          method: "POST",
+          headers: authHeaders(),
+        });
+        if (!res.ok) {
+          connStatus.textContent = "Unauthorized";
+          connStatus.className = "pill disconnected";
+          connectBtn.textContent = "Connect";
+          return;
+        }
+        const ticketData = await res.json();
+        if (!ticketData || !ticketData.ticket) {
+          connStatus.textContent = "Unauthorized";
+          connStatus.className = "pill disconnected";
+          connectBtn.textContent = "Connect";
+          return;
+        }
+        ticketParam = `&ticket=${encodeURIComponent(ticketData.ticket)}`;
+      } catch (_) {
+        connStatus.textContent = "Auth Error";
+        connStatus.className = "pill disconnected";
+        connectBtn.textContent = "Connect";
+        return;
+      } finally {
+        wsConnecting = false;
+      }
+    }
+    ws = new WebSocket(`${proto}://${location.host}/ws/voice?lang=${encodeURIComponent(lang)}&ptt=${pttMode}${ticketParam}`);
     ws.binaryType = "arraybuffer";
     ws.onopen = () => {
       reconnectAttempts = 0;
@@ -450,16 +536,20 @@
     };
     source.connect(workletNode);
     micActive = true;
-    micBtn.textContent = "Stop Mic";
+    micBtn.textContent = "Stop Live Mic";
     micBtn.className = "danger";
+    const wave = $("wave-line");
+    if (wave) wave.classList.add("active");
   }
 
   function stopMic() {
     if (workletNode) { workletNode.disconnect(); workletNode = null; }
     if (micStream) { micStream.getTracks().forEach((t) => t.stop()); micStream = null; }
     micActive = false;
-    micBtn.textContent = "Start Mic";
-    micBtn.className = "primary";
+    micBtn.textContent = "Start Live Mic";
+    micBtn.className = "mic-hero";
+    const wave = $("wave-line");
+    if (wave) wave.classList.remove("active");
   }
 
   connectBtn.onclick = connectWs;
@@ -555,6 +645,7 @@
     confirmCard.style.display = "none";
     currentPendingId = null;
     refreshMetrics();
+    refreshFloorState();
   };
 
   confirmNoBtn.onclick = async () => {
@@ -574,8 +665,36 @@
     confirmCard.style.display = "none";
     currentPendingId = null;
     refreshMetrics();
+    refreshFloorState();
   };
 
+  // Hydrate operator preferences from /login.html if present
+  try {
+    const savedLang = localStorage.getItem("shiftvoice_lang");
+    if (savedLang && langSelect) langSelect.value = savedLang;
+    const savedRole = localStorage.getItem("shiftvoice_role");
+    if (savedRole && phaseSelect) {
+      phaseSelect.value = savedRole;
+      phasePill.textContent = savedRole;
+    }
+    const opName = localStorage.getItem("shiftvoice_operator");
+    const loginLink = $("login-link");
+    if (opName && loginLink) loginLink.textContent = opName;
+  } catch (_) {}
+
+  const logoutBtn = $("logout-btn");
+  if (logoutBtn) {
+    logoutBtn.onclick = () => {
+      try {
+        localStorage.removeItem("shiftvoice_token");
+        localStorage.removeItem("shiftvoice_operator");
+      } catch (_) {}
+      window.location.href = "/login.html";
+    };
+  }
+
   syncNoiseFromHealth();
+  refreshFloorState();
   setInterval(refreshMetrics, 5000);
+  setInterval(refreshFloorState, 8000);
 })();

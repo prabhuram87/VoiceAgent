@@ -127,3 +127,21 @@ def test_app_js_websocket_resilience_and_ptt():
     assert "onpointerleave" in APP_JS
     assert "flushAudioPlayback()" in APP_JS
     assert "touch-action: none" in STYLES_CSS
+
+
+def test_login_page_and_floor_state_endpoint():
+    from fastapi.testclient import TestClient
+    from backend.app.main import app
+    from backend.app.store.seed import seed_database
+
+    seed_database()
+    client = TestClient(app)
+    r_login = client.get("/login.html")
+    assert r_login.status_code == 200
+    assert "ShiftVoice Sign In" in r_login.text
+
+    r_floor = client.get("/api/floor-state")
+    assert r_floor.status_code == 200
+    data = r_floor.json()
+    assert len(data["equipment"]) > 0
+    assert len(data["stock"]) > 0

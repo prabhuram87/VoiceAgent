@@ -8,14 +8,17 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libsndfile1 \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --shell /bin/bash shiftvoice
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY backend/ ./backend/
-COPY data/ ./data/
-COPY frontend/ ./frontend/
+COPY --chown=shiftvoice:shiftvoice backend/ ./backend/
+COPY --chown=shiftvoice:shiftvoice data/ ./data/
+COPY --chown=shiftvoice:shiftvoice frontend/ ./frontend/
+
+USER shiftvoice
 
 EXPOSE 8080
 
