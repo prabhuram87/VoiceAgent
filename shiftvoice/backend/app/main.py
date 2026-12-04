@@ -25,7 +25,8 @@ from backend.app.auth import (
     validate_cors_origins,
     verify_ws_ticket,
 )
-from backend.app.config import ROOT_DIR, get_settings
+from backend.app.cmms import reconcile_stale_outbox
+from backend.app.config import ROOT_DIR, get_settings, validate_cmms_config
 from backend.app.flow import FlowStateMachine, Phase
 from backend.app.guard import get_action_guard
 from backend.app.live_session import LiveSessionManager
@@ -56,16 +57,29 @@ _default_flow = FlowStateMachine(initial_phase=Phase.IDLE)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     validate_auth_config()
+    validate_cmms_config()
     counts = seed_database()
     reconciled = get_action_guard().reconcile_stale_actions()
+    reconciled_outbox = reconcile_stale_outbox()
     if reconciled:
         logger.warning(
             "Reconciled %d stale PROCESSING action(s) on startup: %s",
             len(reconciled),
             [item["pending_id"] for item in reconciled],
         )
+    if reconciled_outbox:
+        logger.warning(
+            "Recovered %d stale SYNCING CMMS outbox item(s) on startup: %s",
+            len(reconciled_outbox),
+            [item["outbox_id"] for item in reconciled_outbox],
+        )
     get_search_backend()
-    logger.info("ShiftVoice startup complete (seeded=%s, reconciled=%d)", counts, len(reconciled))
+    logger.info(
+        "ShiftVoice startup complete (seeded=%s, reconciled_actions=%d, reconciled_outbox=%d)",
+        counts,
+        len(reconciled),
+        len(reconciled_outbox),
+    )
     yield
 
 
@@ -148,6 +162,7 @@ async def health() -> JSONResponse:
             "noise_backend": get_noise_backend_name(
                 s.noise_filter, sample_rate=s.input_sample_rate
             ),
+            "cmms_mode": s.cmms_mode or "unconfigured",
             "auth_required": bool(s.demo_access_token),
         }
     )

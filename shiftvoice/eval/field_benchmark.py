@@ -64,26 +64,33 @@ def run_transcript_and_audio_layer() -> dict[str, Any]:
         if ok_id and ok_al and ok_raw and ok_neg:
             passed += 1
 
-    # Audio SNR 5dB spectral-gate test
+    # Audio SNR 0 / 5 / 10 dB spectral-gate test
     sr = 16000
     t = np.linspace(0, 1.0, sr, endpoint=False, dtype=np.float32)
     clean = 0.5 * np.sin(2 * np.pi * 440.0 * t)
-    noisy = mix_at_snr(clean, generate_plant_noise(sr, sample_rate=sr), 5.0)
-    pcm = np.clip(noisy * 32768.0, -32768, 32767).astype(np.int16).tobytes()
-    sup = NoiseSuppressor(mode="rnnoise")
-    filtered_bytes, lat_ms = sup.process(pcm)
-    filtered = np.frombuffer(filtered_bytes, dtype=np.int16).astype(np.float32) / 32768.0
-    rms_before = round(float(np.sqrt(np.mean((noisy - clean) ** 2))), 4)
-    rms_after = round(float(np.sqrt(np.mean((filtered - clean) ** 2))), 4)
+    noise = generate_plant_noise(sr, sample_rate=sr)
+    sup = NoiseSuppressor(mode="spectral-gate")
+    snr_results: dict[str, dict[str, float]] = {}
+    for snr_db in (0.0, 5.0, 10.0):
+        noisy = mix_at_snr(clean, noise, snr_db)
+        pcm = np.clip(noisy * 32768.0, -32768, 32767).astype(np.int16).tobytes()
+        filtered_bytes, lat_ms = sup.process(pcm)
+        filtered = np.frombuffer(filtered_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+        snr_results[f"snr_{int(snr_db)}db"] = {
+            "rms_before": round(float(np.sqrt(np.mean((noisy - clean) ** 2))), 4),
+            "rms_after": round(float(np.sqrt(np.mean((filtered - clean) ** 2))), 4),
+            "latency_ms": lat_ms,
+        }
 
     return {
         "layer": "transcript_and_audio",
         "passed": passed,
         "total": len(cases),
         "noise_backend": sup.active_backend_name,
-        "snr5_rms_before": rms_before,
-        "snr5_rms_after": rms_after,
-        "filter_latency_ms": lat_ms,
+        "snr5_rms_before": snr_results["snr_5db"]["rms_before"],
+        "snr5_rms_after": snr_results["snr_5db"]["rms_after"],
+        "filter_latency_ms": snr_results["snr_5db"]["latency_ms"],
+        "snr_sweep": snr_results,
     }
 
 

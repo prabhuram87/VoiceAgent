@@ -43,6 +43,9 @@ CREATE TABLE IF NOT EXISTS cmms_outbox (
     attempt_count INTEGER NOT NULL DEFAULT 0,
     max_retries INTEGER NOT NULL DEFAULT 3,
     next_retry_at REAL,
+    claimed_at REAL,
+    lease_expires_at REAL,
+    worker_id TEXT,
     external_id TEXT,
     last_error TEXT,
     created_at TEXT NOT NULL,
@@ -54,12 +57,25 @@ CREATE INDEX IF NOT EXISTS idx_cmms_outbox_status_retry
     ON cmms_outbox (status, next_retry_at);
 """
 
+_OUTBOX_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("claimed_at", "REAL"),
+    ("lease_expires_at", "REAL"),
+    ("worker_id", "TEXT"),
+)
+
 
 def ensure_outbox_table(db_path: Optional[Path] = None) -> None:
-    """Ensure the cmms_outbox table and index exist."""
+    """Ensure the cmms_outbox table, lease columns, and index exist."""
     conn = get_connection(db_path)
     try:
         conn.executescript(_OUTBOX_DDL)
+        cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(cmms_outbox)").fetchall()
+        }
+        for col_name, col_def in _OUTBOX_MIGRATIONS:
+            if col_name not in cols:
+                conn.execute(f"ALTER TABLE cmms_outbox ADD COLUMN {col_name} {col_def}")
         conn.commit()
     finally:
         conn.close()
@@ -88,6 +104,7 @@ def get_cmms_provider(
 
 
 def _row_to_dict(row: Any) -> dict[str, Any]:
+    keys = row.keys()
     return {
         "outbox_id": row["outbox_id"],
         "entity_type": row["entity_type"],
@@ -100,6 +117,9 @@ def _row_to_dict(row: Any) -> dict[str, Any]:
         "attempt_count": int(row["attempt_count"] or 0),
         "max_retries": int(row["max_retries"] or 0),
         "next_retry_at": float(row["next_retry_at"]) if row["next_retry_at"] is not None else None,
+        "claimed_at": float(row["claimed_at"]) if "claimed_at" in keys and row["claimed_at"] is not None else None,
+        "lease_expires_at": float(row["lease_expires_at"]) if "lease_expires_at" in keys and row["lease_expires_at"] is not None else None,
+        "worker_id": row["worker_id"] if "worker_id" in keys else None,
         "external_id": row["external_id"],
         "last_error": row["last_error"],
         "created_at": row["created_at"],
@@ -143,6 +163,7 @@ def _finalize_sync_attempt(
     now_iso = utc_now_iso()
     now_ts = time.time()
     outbox_id = claimed["outbox_id"]
+    worker_id = claimed.get("worker_id")
     attempt_count = int(claimed["attempt_count"])
     max_retries = int(claimed["max_retries"])
 
@@ -150,22 +171,21 @@ def _finalize_sync_attempt(
     try:
         conn.execute("BEGIN IMMEDIATE")
         if result.ok:
-            conn.execute(
+            cur = conn.execute(
                 """
                 UPDATE cmms_outbox
                 SET status = ?,
                     external_id = ?,
                     last_error = NULL,
                     next_retry_at = NULL,
+                    worker_id = NULL,
+                    lease_expires_at = NULL,
                     updated_at = ?,
                     synced_at = ?
-                WHERE outbox_id = ?
+                WHERE outbox_id = ? AND status = ? AND worker_id = ?
                 """,
-                (SYNCED, result.external_id, now_iso, now_iso, outbox_id),
+                (SYNCED, result.external_id, now_iso, now_iso, outbox_id, SYNCING, worker_id),
             )
-            conn.commit()
-            row = conn.execute("SELECT * FROM cmms_outbox WHERE outbox_id = ?", (outbox_id,)).fetchone()
-            updated = _row_to_dict(row)
         else:
             if result.retryable and attempt_count < max_retries:
                 backoff = min(60.0, max(0.0, float(retry_base_seconds)) * (2 ** max(0, attempt_count - 1)))
@@ -175,20 +195,38 @@ def _finalize_sync_attempt(
                 next_retry_at = None
                 next_status = FAILED_REQUIRES_REVIEW
 
-            conn.execute(
+            cur = conn.execute(
                 """
                 UPDATE cmms_outbox
                 SET status = ?,
                     next_retry_at = ?,
                     last_error = ?,
+                    worker_id = NULL,
+                    lease_expires_at = NULL,
                     updated_at = ?
-                WHERE outbox_id = ?
+                WHERE outbox_id = ? AND status = ? AND worker_id = ?
                 """,
-                (next_status, next_retry_at, result.error, now_iso, outbox_id),
+                (next_status, next_retry_at, result.error, now_iso, outbox_id, SYNCING, worker_id),
             )
+        if cur.rowcount != 1:
             conn.commit()
             row = conn.execute("SELECT * FROM cmms_outbox WHERE outbox_id = ?", (outbox_id,)).fetchone()
-            updated = _row_to_dict(row)
+            latest = _row_to_dict(row) if row is not None else {"outbox_id": outbox_id}
+            latest["fenced"] = True
+            latest["finalized"] = False
+            log_audit(
+                session_id,
+                "cmms_fenced_finalize",
+                tool_name="cmms_outbox",
+                payload={"outbox_id": outbox_id, "stale_worker_id": worker_id},
+                result={"status": latest.get("status")},
+                db_path=db_path,
+            )
+            return latest
+
+        conn.commit()
+        row = conn.execute("SELECT * FROM cmms_outbox WHERE outbox_id = ?", (outbox_id,)).fetchone()
+        updated = _row_to_dict(row)
     finally:
         conn.close()
 
@@ -238,9 +276,16 @@ def _finalize_sync_attempt(
 def _claim_single_outbox_row(
     outbox_id: str,
     allowed_statuses: tuple[str, ...],
+    worker_id: Optional[str] = None,
+    lease_seconds: Optional[float] = None,
+    now: Optional[float] = None,
     db_path: Optional[Path] = None,
 ) -> Optional[dict[str, Any]]:
     now_iso = utc_now_iso()
+    now_ts = time.time() if now is None else float(now)
+    eff_lease = float(lease_seconds if lease_seconds is not None else get_settings().cmms_lease_seconds)
+    eff_worker = worker_id or f"worker-{uuid.uuid4().hex[:8]}"
+    lease_exp = now_ts + eff_lease
     placeholders = ", ".join("?" for _ in allowed_statuses)
     conn = get_connection(db_path)
     try:
@@ -249,11 +294,14 @@ def _claim_single_outbox_row(
             f"""
             UPDATE cmms_outbox
             SET status = ?,
+                claimed_at = ?,
+                lease_expires_at = ?,
+                worker_id = ?,
                 attempt_count = COALESCE(attempt_count, 0) + 1,
                 updated_at = ?
             WHERE outbox_id = ? AND status IN ({placeholders})
             """,
-            (SYNCING, now_iso, outbox_id, *allowed_statuses),
+            (SYNCING, now_ts, lease_exp, eff_worker, now_iso, outbox_id, *allowed_statuses),
         )
         if cur.rowcount != 1:
             conn.commit()
@@ -397,6 +445,80 @@ def enqueue_and_sync(
     return finalized
 
 
+def reconcile_stale_outbox(
+    now: Optional[float] = None,
+    session_id: str = "outbox_recovery",
+    db_path: Optional[Path] = None,
+) -> list[dict[str, Any]]:
+    """Recover stale SYNCING outbox rows whose worker lease has expired."""
+    ensure_outbox_table(db_path)
+    check_ts = time.time() if now is None else float(now)
+    now_iso = utc_now_iso()
+    recovered: list[dict[str, Any]] = []
+
+    conn = get_connection(db_path)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        stale_rows = conn.execute(
+            """
+            SELECT * FROM cmms_outbox
+            WHERE status = ?
+              AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
+            """,
+            (SYNCING, check_ts),
+        ).fetchall()
+
+        for row in stale_rows:
+            oid = row["outbox_id"]
+            attempt_count = int(row["attempt_count"] or 0)
+            max_retries = int(row["max_retries"] or 0)
+            if attempt_count >= max_retries:
+                next_status = FAILED_REQUIRES_REVIEW
+                next_retry_at: Optional[float] = None
+                err = "Worker lease expired after max attempts; manual reconciliation required."
+            else:
+                next_status = RETRY_PENDING
+                next_retry_at = check_ts
+                err = "Recovered from expired worker lease."
+
+            cur = conn.execute(
+                """
+                UPDATE cmms_outbox
+                SET status = ?,
+                    next_retry_at = ?,
+                    worker_id = NULL,
+                    lease_expires_at = NULL,
+                    last_error = ?,
+                    updated_at = ?
+                WHERE outbox_id = ? AND status = ?
+                """,
+                (next_status, next_retry_at, err, now_iso, oid, SYNCING),
+            )
+            if cur.rowcount == 1:
+                updated = conn.execute("SELECT * FROM cmms_outbox WHERE outbox_id = ?", (oid,)).fetchone()
+                if updated is not None:
+                    recovered.append(_row_to_dict(updated))
+        conn.commit()
+    finally:
+        conn.close()
+
+    for item in recovered:
+        log_audit(
+            session_id,
+            "cmms_outbox_recovered",
+            tool_name="cmms_outbox",
+            payload={
+                "outbox_id": item["outbox_id"],
+                "local_id": item["local_id"],
+                "attempt_count": item["attempt_count"],
+                "provider_mode": item["provider_mode"],
+            },
+            result={"status": item["status"], "error": item["last_error"]},
+            db_path=db_path,
+        )
+    return recovered
+
+
 def process_outbox_once(
     limit: int = 20,
     provider: Optional[CMMSProvider] = None,
@@ -404,11 +526,19 @@ def process_outbox_once(
     session_id: str = "outbox_worker",
     retry_base_seconds: float = 1.0,
     now: Optional[float] = None,
+    worker_id: Optional[str] = None,
+    lease_seconds: Optional[float] = None,
     db_path: Optional[Path] = None,
 ) -> list[dict[str, Any]]:
-    """Atomically claim due SYNC_PENDING / RETRY_PENDING items and process them."""
+    """Recover expired leases, atomically claim due items with a worker lease, and process them."""
     ensure_outbox_table(db_path)
     check_ts = time.time() if now is None else float(now)
+    reconcile_stale_outbox(now=check_ts, session_id=session_id, db_path=db_path)
+
+    settings = get_settings()
+    eff_lease = float(lease_seconds if lease_seconds is not None else settings.cmms_lease_seconds)
+    eff_worker = worker_id or f"worker-{uuid.uuid4().hex[:8]}"
+    lease_exp = check_ts + eff_lease
     now_iso = utc_now_iso()
 
     claimed_rows: list[dict[str, Any]] = []
@@ -433,12 +563,15 @@ def process_outbox_once(
                 """
                 UPDATE cmms_outbox
                 SET status = ?,
+                    claimed_at = ?,
+                    lease_expires_at = ?,
+                    worker_id = ?,
                     attempt_count = COALESCE(attempt_count, 0) + 1,
                     updated_at = ?
                 WHERE outbox_id = ?
                   AND (status = ? OR (status = ? AND (next_retry_at IS NULL OR next_retry_at <= ?)))
                 """,
-                (SYNCING, now_iso, oid, SYNC_PENDING, RETRY_PENDING, check_ts),
+                (SYNCING, check_ts, lease_exp, eff_worker, now_iso, oid, SYNC_PENDING, RETRY_PENDING, check_ts),
             )
             if cur.rowcount == 1:
                 row = conn.execute("SELECT * FROM cmms_outbox WHERE outbox_id = ?", (oid,)).fetchone()
@@ -448,26 +581,37 @@ def process_outbox_once(
     finally:
         conn.close()
 
+    active_mode = (provider_mode or settings.cmms_mode).strip().lower()
     results: list[dict[str, Any]] = []
     for claimed in claimed_rows:
-        eff_provider = provider if provider is not None else get_cmms_provider(
-            provider_mode or claimed["provider_mode"],
-            db_path=db_path,
-        )
-        if eff_provider is None:
+        if provider is None and claimed["provider_mode"] != active_mode:
             sync_res = CMMSSyncResult(
                 ok=False,
-                retryable=True,
-                error="CMMS provider is disabled.",
+                retryable=False,
+                error=(
+                    f"Provider mode mismatch: item queued under '{claimed['provider_mode']}', "
+                    f"current mode is '{active_mode}'. Manual review required."
+                ),
             )
         else:
-            sync_res = _dispatch_to_provider(
-                eff_provider,
-                entity_type=claimed["entity_type"],
-                payload=claimed["payload"],
-                idempotency_key=claimed["idempotency_key"],
-                correlation_id=claimed["correlation_id"],
+            eff_provider = provider if provider is not None else get_cmms_provider(
+                claimed["provider_mode"],
+                db_path=db_path,
             )
+            if eff_provider is None:
+                sync_res = CMMSSyncResult(
+                    ok=False,
+                    retryable=True,
+                    error="CMMS provider is disabled.",
+                )
+            else:
+                sync_res = _dispatch_to_provider(
+                    eff_provider,
+                    entity_type=claimed["entity_type"],
+                    payload=claimed["payload"],
+                    idempotency_key=claimed["idempotency_key"],
+                    correlation_id=claimed["correlation_id"],
+                )
         results.append(
             _finalize_sync_attempt(
                 claimed,

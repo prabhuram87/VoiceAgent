@@ -1,9 +1,11 @@
 import os
 from functools import lru_cache
 from pathlib import Path
+from typing import Any, Optional
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
+VALID_CMMS_MODES = ("disabled", "sandbox", "live")
 
 
 class Settings(BaseSettings):
@@ -43,11 +45,12 @@ class Settings(BaseSettings):
     db_path: str = "data/shiftvoice.db"
     embeddings_path: str = "data/embeddings.npz"
 
-    cmms_mode: str = "sandbox"
+    cmms_mode: str = ""
     cmms_base_url: str = ""
     cmms_api_key: str = ""
     cmms_timeout_seconds: float = 5.0
     cmms_max_retries: int = 3
+    cmms_lease_seconds: float = 30.0
 
     price_text_in_per_1m: float = 0.15
     price_text_out_per_1m: float = 0.60
@@ -57,9 +60,41 @@ class Settings(BaseSettings):
     port: int = 8080
     log_level: str = "INFO"
 
+    def model_post_init(self, __context: Any) -> None:
+        if not self.cmms_mode.strip() and self.environment.strip().lower() != "production":
+            self.cmms_mode = "sandbox"
+
     def resolve_path(self, rel_or_abs: str) -> Path:
         p = Path(rel_or_abs)
         return p if p.is_absolute() else ROOT_DIR / p
+
+
+def validate_cmms_config(settings: Optional[Settings] = None) -> None:
+    """Validate explicit CMMS deployment mode and live-mode credentials (fail-closed in production)."""
+    s = settings or get_settings()
+    env = s.environment.strip().lower()
+    mode = s.cmms_mode.strip().lower()
+
+    if env == "production" and not mode:
+        raise RuntimeError(
+            "Fail-closed: CMMS_MODE must be explicitly configured (disabled, sandbox, or live) when ENVIRONMENT=production."
+        )
+    if not mode:
+        return
+    if mode not in VALID_CMMS_MODES:
+        raise RuntimeError(
+            f"Invalid CMMS_MODE '{s.cmms_mode}'. Must be one of {list(VALID_CMMS_MODES)}."
+        )
+    if mode == "live":
+        base_url = s.cmms_base_url.strip()
+        if not (base_url.startswith("http://") or base_url.startswith("https://")) or len(base_url) <= 8:
+            raise RuntimeError(
+                "Invalid CMMS configuration: CMMS_BASE_URL must be a valid http(s) URL when CMMS_MODE=live."
+            )
+        if not s.cmms_api_key.strip():
+            raise RuntimeError(
+                "Invalid CMMS configuration: CMMS_API_KEY must be set when CMMS_MODE=live."
+            )
 
 
 @lru_cache

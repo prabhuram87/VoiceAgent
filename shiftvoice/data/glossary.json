@@ -1,5 +1,43 @@
 [
   {
+    "term": "motor",
+    "lang": "en",
+    "targets": [
+      "MTR-L3-014",
+      "MTR-L3-015"
+    ],
+    "target_type": "equipment"
+  },
+  {
+    "term": "first motor",
+    "lang": "en",
+    "targets": [
+      "MTR-L3-014"
+    ],
+    "target_type": "equipment"
+  },
+  {
+    "term": "last motor",
+    "lang": "en",
+    "targets": [
+      "MTR-L3-015"
+    ],
+    "target_type": "equipment"
+  },
+  {
+    "term": "packaging machine",
+    "lang": "en",
+    "targets": [
+      "MTR-L3-014",
+      "MTR-L3-015",
+      "SLR-L3-004",
+      "SLR-L3-005",
+      "LBL-L3-002",
+      "LBL-L3-003"
+    ],
+    "target_type": "equipment"
+  },
+  {
     "term": "conveyor motor",
     "lang": "en",
     "targets": [
@@ -356,6 +394,30 @@
       "HTR-CRT-400W"
     ],
     "target_type": "part"
+  },
+  {
+    "term": "patta",
+    "lang": "hi",
+    "targets": [
+      "CNV-L3-001"
+    ],
+    "target_type": "equipment"
+  },
+  {
+    "term": "patta",
+    "lang": "hi",
+    "targets": [
+      "CNV-L3-001"
+    ],
+    "target_type": "equipment"
+  },
+  {
+    "term": "patta",
+    "lang": "hi",
+    "targets": [
+      "CNV-L3-001"
+    ],
+    "target_type": "equipment"
   },
   {
     "term": "patta",

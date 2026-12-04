@@ -107,6 +107,14 @@ class GlossaryResolver:
                     "matched_term": eq["id"],
                     "needs_confirmation": False,
                 }
+            if len(known_ids) > 1:
+                return {
+                    "equipment_id": None,
+                    "confidence": 0.9,
+                    "candidates": self._build_candidates(known_ids),
+                    "matched_term": ", ".join(known_ids),
+                    "needs_confirmation": True,
+                }
             if unknown_ids and not known_ids:
                 return {
                     "equipment_id": None,
@@ -126,17 +134,29 @@ class GlossaryResolver:
             if normalize_term(entry["term"]) == norm and norm:
                 return self._format_match(entry, 0.92, area)
 
-        # 3. Substring / contained glossary term or fuzzy match via rapidfuzz
+        # 3. Substring / contained glossary term (prefer longest/most specific match)
+        best_sub_entry = None
+        best_sub_len = 0
+        for entry in self._entries:
+            e_norm = normalize_term(entry["term"])
+            if not e_norm:
+                continue
+            if re.search(rf"(?<!\w){re.escape(e_norm)}(?!\w)", norm) and len(e_norm) > best_sub_len:
+                best_sub_len = len(e_norm)
+                best_sub_entry = entry
+        if best_sub_entry is not None:
+            return self._format_match(best_sub_entry, 0.88, area)
+
+        # 4. Fuzzy match via rapidfuzz (cap partial WRatio at 0.75 unless token_sort_ratio agrees)
         best_entry = None
         best_score = 0.0
         for entry in self._entries:
             e_norm = normalize_term(entry["term"])
             if not e_norm:
                 continue
-            if e_norm in norm:
-                score = 0.88
-            else:
-                score = fuzz.WRatio(norm, e_norm) / 100.0
+            token_score = fuzz.token_sort_ratio(norm, e_norm) / 100.0
+            w_score = fuzz.WRatio(norm, e_norm) / 100.0
+            score = w_score if token_score >= 0.78 else min(w_score, 0.75)
             if score > best_score:
                 best_score = score
                 best_entry = entry
@@ -144,7 +164,9 @@ class GlossaryResolver:
         # Also fuzzy-match against equipment names directly
         for eq in self._equipment_map.values():
             eq_norm = normalize_term(eq["name"])
-            score = fuzz.WRatio(norm, eq_norm) / 100.0
+            token_score = fuzz.token_sort_ratio(norm, eq_norm) / 100.0
+            w_score = fuzz.WRatio(norm, eq_norm) / 100.0
+            score = w_score if token_score >= 0.78 else min(w_score, 0.75)
             if score > best_score:
                 best_score = score
                 best_entry = {"term": eq["name"], "targets": [eq["id"]], "target_type": "equipment"}

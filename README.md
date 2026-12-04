@@ -31,7 +31,7 @@
    - Pluggable server-side noise suppressor (`off | spectral-gate`) with per-chunk latency tracking.
    - Real-time telemetry and `GET /api/metrics` (turn latency p50/p95, tool/retrieval latencies, transcript corrections, CMMS sync status, interruptions, token usage, configurable cost).
 6. **CMMS / ERP Outbox Adapter (`cmms/`):**
-   - Optional `SandboxCMMSProvider` (default) and `RestCMMSProvider` (`httpx`) backed by a durable SQLite `cmms_outbox` (`LOCAL_COMMITTED -> SYNC_PENDING -> SYNCING -> SYNCED / RETRY_PENDING / FAILED_REQUIRES_REVIEW`) invoked only after `ActionGuard` confirmation.
+   - `SandboxCMMSProvider` (local development default) and `RestCMMSProvider` (`httpx`) backed by a durable SQLite `cmms_outbox` with lease-based crash recovery and worker fencing (`LOCAL_COMMITTED -> SYNC_PENDING -> SYNCING -> SYNCED / RETRY_PENDING / FAILED_REQUIRES_REVIEW`) invoked only after `ActionGuard` confirmation. Production deployments require explicit `CMMS_MODE` (`disabled`, `sandbox`, or `live`).
 
 ---
 
@@ -40,12 +40,12 @@
 ```mermaid
 flowchart LR
     Browser["Browser UI (AudioWorklet 16kHz PCM In / 24kHz PCM Out)"] <-->|WebSocket /ws/voice| FastAPI["FastAPI Server (main.py)"]
-    FastAPI --> Noise["Noise Suppressor (off / rnnoise / deepfilter)"]
+    FastAPI --> Noise["Noise Suppressor (off / spectral-gate)"]
     Noise --> Live["Gemini Live Session (live_session.py)"]
     FastAPI --> Flow["Phase State Machine (IDLE -> CAPTURE -> BRIEF -> QUERY -> CONFIRM)"]
     Live <-->|Function Calls| Registry["Tool Registry & ADK Tools"]
     Registry --> ReadTools["Read Tools: lookup_equipment, search_knowledge, get_briefing, check_spare_stock"]
-    Registry --> Guard["ActionGuard (propose_action -> 60s TTL + SHA-256 -> confirm_action)"]
+    Registry --> Guard["ActionGuard (propose_action -> 120s TTL + SHA-256 -> confirm_action)"]
     Guard --> WriteTools["Write Tools: log_handover, create_work_order, flag_safety_issue, save_knowledge_entry"]
     ReadTools --> SQLite["SQLite + Vector Index (data/shiftvoice.db, embeddings.npz)"]
     WriteTools --> SQLite
@@ -70,7 +70,7 @@ shiftvoice/
 │   └── tools/               # Read/write tools + registry.py
 ├── data/                    # Equipment, stock, glossary, manuals, tickets, handovers
 ├── frontend/                # index.html, app.js, audio-worklet.js, styles.css
-├── eval/                    # cases.jsonl (42 cases), run_eval.py, mix_noise.py, report.md
+├── eval/                    # cases.jsonl (50 cases), run_eval.py, vernacular_benchmark.py, field_benchmark.py, report.md
 ├── tests/                   # Unit & integration tests (pytest)
 ├── Dockerfile
 ├── deploy.sh
@@ -122,16 +122,17 @@ See `shiftvoice/deploy.sh` (`ENVIRONMENT=production`, `--max-instances 1`, `--no
 ## Security, Persistence & Deployment Notes
 
 - **Fail-Closed Production Auth:** When `ENVIRONMENT=production`, `main.py` refuses to start unless `DEMO_ACCESS_TOKEN` is configured (`ALLOW_DEV_AUTH_BYPASS=true` is rejected in production). WebSocket connections authenticate via short-lived (`30s` TTL), single-use HMAC-signed tickets from `POST /api/ws-ticket` (no long-lived tokens in URL query parameters). Sessions and pending actions are bound to the authenticated principal.
-- **SQLite WAL & Single-Instance Cloud Run:** `db.py` enables `PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;` and `deploy.sh` pins `--max-instances 1` with `REQUIRE_VERTEX_EMBEDDINGS=true`. Session affinity is best-effort routing only and does not provide multi-instance state durability; multi-instance production requires Cloud SQL PostgreSQL and Vertex AI Vector Search.
-- **Known Limitations:** `gemini-2.5-flash` (`TEXT_MODEL`) returns `404 NOT_FOUND` on project `buildwithgemini-516708` (so ADK `InMemoryRunner` eval is `NOT RUN`, while live `gemini-live-2.5-flash-native-audio` agent eval is `13/15`). Supervisor notifications (`flag_safety_issue`) are mocked in SQLite.
+- **SQLite WAL & Single-Instance Cloud Run:** `db.py` enables `PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;` and `deploy.sh` pins `--max-instances 1` with `REQUIRE_VERTEX_EMBEDDINGS=true`. **Container-local SQLite and `embeddings.npz` files are not durable across Cloud Run instance replacement or redeployment.** Session affinity is best-effort routing only; durable multi-instance production requires Cloud SQL PostgreSQL and Vertex AI Vector Search.
+- **Explicit CMMS Deployment Mode:** `deploy.sh` requires `CMMS_MODE` (`disabled`, `sandbox`, or `live`). When `CMMS_MODE=live`, `CMMS_BASE_URL` and `CMMS_API_KEY` are required and never printed. Provider-mode changes do not silently reroute previously queued outbox items.
+- **Known Limitations:** `gemini-2.5-flash` (`TEXT_MODEL`) returns `404 NOT_FOUND` on project `buildwithgemini-516708` (so ADK `InMemoryRunner` eval is `NOT RUN`; validate access with `python -m backend.app.tools.registry --check-adk`). Noise suppression uses a NumPy FFT spectral gate (`spectral-gate`), not native RNNoise/DeepFilterNet. Supervisor notifications (`flag_safety_issue`) are stored in SQLite.
 
 ```bash
 cd shiftvoice
 chmod +x deploy.sh
-GOOGLE_CLOUD_PROJECT=YOUR_GCP_PROJECT_ID ./deploy.sh
+GOOGLE_CLOUD_PROJECT=YOUR_GCP_PROJECT_ID CMMS_MODE=sandbox ./deploy.sh
 ```
 
-`deploy.sh` builds from `Dockerfile` and deploys to Cloud Run with `--allow-unauthenticated`, `--session-affinity`, and `--timeout 3600` for persistent WebSocket audio streaming.
+`deploy.sh` builds from `Dockerfile` and deploys to Cloud Run with `--no-allow-unauthenticated` by default (set `ALLOW_UNAUTHENTICATED=true` with `DEMO_ACCESS_TOKEN` for public demos), `--session-affinity`, `--max-instances 1`, and `--timeout 3600` for persistent WebSocket audio streaming.
 
 ---
 
@@ -140,24 +141,29 @@ GOOGLE_CLOUD_PROJECT=YOUR_GCP_PROJECT_ID ./deploy.sh
 ```bash
 cd shiftvoice
 
-# Run unit and integration tests (15/15 passing)
+# Run offline CI suite (excludes authenticated Vertex AI integration tests)
+GOOGLE_GENAI_USE_VERTEXAI=false .venv/bin/python -m pytest -v -m "not vertex_integration"
+
+# Run full pytest suite (requires Vertex AI credentials)
 .venv/bin/python -m pytest -v
 
-# Run 42-case evaluation harness & regenerate eval/report.md
-PYTHONPATH=. .venv/bin/python eval/run_eval.py
+# Run 50-case deterministic component evaluation (eval/report.md)
+PYTHONPATH=. .venv/bin/python -m eval.run_eval --component-only
 
-# Mix synthetic plant noise at 0, 5, 10 dB SNR into a clean 16kHz WAV
-PYTHONPATH=. .venv/bin/python eval/mix_noise.py --clean path/to/clean.wav
+# Run vernacular RAG & field benchmarks (offline mode)
+GOOGLE_GENAI_USE_VERTEXAI=false PYTHONPATH=. .venv/bin/python -m eval.vernacular_benchmark --offline
+GOOGLE_GENAI_USE_VERTEXAI=false PYTHONPATH=. .venv/bin/python -m eval.field_benchmark --offline
+
+# Validate ADK TEXT_MODEL availability on Vertex AI
+PYTHONPATH=. .venv/bin/python -m backend.app.tools.registry --check-adk
 ```
-
-Baseline offline evaluation (`shiftvoice/eval/report.md`): **37/42 (88.1%)** passed across knowledge, cross-language, slang resolution, handover capture, guarded actions, and unanswerable refusal categories (`p50 = 0.08 ms`, `p95 = 0.79 ms`).
 
 ---
 
 ## Demo Walkthrough
 
 1. **Outgoing Handover (Hinglish + Noise Filter ON):**
-   Toggle **Noise Filter: RNNOISE**, select `CAPTURE`, and say:
+   Toggle **Noise Filter: ON (spectral-gate)**, select `CAPTURE`, and say:
    *"Line 3 ka conveyor motor garam ho raha tha, maine bolt tight kiya, 8 baje vibration dobara check karna."*
    ShiftVoice asks which motor (`MTR-L3-014` vs `MTR-L3-015`), collects missing fields, proposes `log_handover`, reads back, and waits for verbal or UI confirmation.
 2. **Barge-In Interruption:**

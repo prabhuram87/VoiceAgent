@@ -207,7 +207,7 @@ def evaluate_flow_component() -> dict[str, Any]:
 
 
 def run_noise_benchmark() -> dict[str, dict[str, float]]:
-    """Compare clean vs SNR 5 dB with noise filter off vs rnnoise."""
+    """Compare clean vs SNR 0/5/10 dB with noise filter off vs spectral-gate."""
     sr = 16000
     t = np.linspace(0, 1.0, sr, endpoint=False, dtype=np.float32)
     clean = 0.5 * np.sin(2 * np.pi * 440.0 * t)
@@ -216,7 +216,7 @@ def run_noise_benchmark() -> dict[str, dict[str, float]]:
     pcm_noisy = np.clip(noisy_5db * 32768.0, -32768, 32767).astype(np.int16).tobytes()
 
     sup_off = NoiseSuppressor(mode="off")
-    sup_on = NoiseSuppressor(mode="rnnoise")
+    sup_on = NoiseSuppressor(mode="spectral-gate")
 
     _, lat_off = sup_off.process(pcm_noisy)
     filtered_bytes, lat_on = sup_on.process(pcm_noisy)
@@ -226,7 +226,7 @@ def run_noise_benchmark() -> dict[str, dict[str, float]]:
     rms_filtered = float(np.sqrt(np.mean((filtered - clean) ** 2)))
     return {
         "clean_vs_snr5_off": {"noise_rms": round(rms_noisy, 4), "filter_latency_ms": lat_off},
-        "snr5_rnnoise_on": {"noise_rms": round(rms_filtered, 4), "filter_latency_ms": lat_on},
+        "snr5_spectral_gate_on": {"noise_rms": round(rms_filtered, 4), "filter_latency_ms": lat_on},
     }
 
 
@@ -284,7 +284,7 @@ def run_component_eval(report_path: Path = REPORT_PATH) -> dict[str, Any]:
         "| Condition | Noise RMS | Filter Latency (ms) |",
         "| --- | ---: | ---: |",
         f"| SNR 5 dB (Filter OFF) | {noise_bench['clean_vs_snr5_off']['noise_rms']} | {noise_bench['clean_vs_snr5_off']['filter_latency_ms']} |",
-        f"| SNR 5 dB (RNNoise Fallback ON) | {noise_bench['snr5_rnnoise_on']['noise_rms']} | {noise_bench['snr5_rnnoise_on']['filter_latency_ms']} |",
+        f"| SNR 5 dB (Spectral Gate ON) | {noise_bench['snr5_spectral_gate_on']['noise_rms']} | {noise_bench['snr5_spectral_gate_on']['filter_latency_ms']} |",
         "",
         "## Top Failures",
         "",
@@ -638,10 +638,19 @@ async def _run_live_confirmation_case(
             timeout=timeout_s,
         )
         if flow.phase != prev_phase:
+            pending_id = None
+            for tr in t1.get("tool_responses", []):
+                resp = tr.get("response")
+                if isinstance(resp, dict) and resp.get("pending_id"):
+                    pending_id = resp["pending_id"]
+                    break
+            phase_msg = f"[Phase Update]\n{flow.build_system_instruction()}"
+            if pending_id:
+                phase_msg += f"\nActive pending_id awaiting confirmation: {pending_id}"
             await session.send_client_content(
                 turns=types.Content(
                     role="user",
-                    parts=[types.Part.from_text(text=f"[Phase Update]\n{flow.build_system_instruction()}")],
+                    parts=[types.Part.from_text(text=phase_msg)],
                 ),
                 turn_complete=False,
             )

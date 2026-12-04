@@ -210,6 +210,18 @@ async def dispatch_tool_call(
         return res
 
     if tool_name == "propose_action":
+        if flow is not None and getattr(flow, "phase", None) == Phase.CONFIRM:
+            active = guard.get_active_pending(session_id)
+            if active is not None:
+                return {
+                    "accepted": False,
+                    "error": (
+                        f"Pending action '{active['pending_id']}' is already awaiting confirmation. "
+                        "Call confirm_action instead of proposing a duplicate action."
+                    ),
+                    "existing_pending_id": active["pending_id"],
+                    "readback": active["readback"],
+                }
         target_tool = str(args.get("tool", ""))
         target_args = dict(args.get("args", {}))
         res = guard.propose_action(session_id=session_id, tool_name=target_tool, args=target_args)
@@ -479,3 +491,51 @@ async def run_adk_turn(
         "tokens_in": tokens_in,
         "tokens_out": tokens_out,
     }
+
+
+def validate_adk_model_access(model: Optional[str] = None) -> dict[str, Any]:
+    """Validate TEXT_MODEL availability for Google ADK without silently switching models."""
+    from google import genai as google_genai
+
+    settings = get_settings()
+    target_model = model or settings.text_model
+    if settings.google_genai_use_vertexai:
+        client = google_genai.Client(
+            vertexai=True,
+            project=settings.google_cloud_project or None,
+            location=settings.google_cloud_location,
+        )
+    else:
+        client = google_genai.Client(api_key=settings.gemini_api_key or None)
+
+    try:
+        client.models.generate_content(model=target_model, contents="ping")
+        return {
+            "ok": True,
+            "model": target_model,
+            "vertexai": settings.google_genai_use_vertexai,
+            "project": settings.google_cloud_project,
+            "location": settings.google_cloud_location,
+        }
+    except Exception as exc:
+        raise RuntimeError(
+            f"ADK TEXT_MODEL '{target_model}' is unavailable in project='{settings.google_cloud_project}' "
+            f"location='{settings.google_cloud_location}' (vertexai={settings.google_genai_use_vertexai}): "
+            f"{type(exc).__name__}: {exc}. Verify Vertex AI API enablement, IAM roles/aiplatform.user, "
+            f"and publisher model access in the configured region."
+        ) from exc
+
+
+if __name__ == "__main__":
+    import argparse
+    import json as _json
+
+    parser = argparse.ArgumentParser(description="ShiftVoice registry / ADK model diagnostic.")
+    parser.add_argument("--check-adk", action="store_true", help="Validate TEXT_MODEL access for ADK.")
+    args = parser.parse_args()
+    if args.check_adk:
+        try:
+            print(_json.dumps(validate_adk_model_access(), indent=2))
+        except Exception as err:
+            print(f"ERROR: {err}")
+            raise SystemExit(1)
