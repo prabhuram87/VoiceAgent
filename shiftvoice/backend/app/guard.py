@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -51,8 +52,26 @@ def _parse_date(date_str: str) -> bool:
     return False
 
 
+def normalize_write_args(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+    """Normalize write tool arguments to a canonical structure."""
+    if tool_name == "log_handover":
+        rec = dict(args["record"]) if isinstance(args.get("record"), dict) else dict(args)
+        if rec.get("equipment_id") is not None:
+            rec["equipment_id"] = str(rec["equipment_id"]).strip().upper()
+        return {"record": rec}
+
+    out = dict(args)
+    if out.get("equipment_id") is not None:
+        out["equipment_id"] = str(out["equipment_id"]).strip().upper()
+    if tool_name == "create_work_order" and out.get("priority") is not None:
+        out["priority"] = str(out["priority"]).strip().lower()
+    return out
+
+
 def validate_write_args(tool_name: str, args: dict[str, Any]) -> Optional[str]:
     """Validate arguments for write tools. Returns error message or None if valid."""
+    if not isinstance(args, dict):
+        return "Arguments must be a JSON object."
     if tool_name not in ALLOWED_WRITE_TOOLS:
         return f"Tool '{tool_name}' is not a permitted write tool."
 
@@ -60,25 +79,26 @@ def validate_write_args(tool_name: str, args: dict[str, Any]) -> Optional[str]:
         if isinstance(v, str) and len(v) > MAX_STR_LEN:
             return f"Field '{k}' exceeds maximum length of {MAX_STR_LEN} characters."
 
-    eq_id = args.get("equipment_id")
-    if tool_name == "log_handover" and isinstance(args.get("record"), dict):
-        rec = args["record"]
-        eq_id = rec.get("equipment_id")
+    if tool_name == "log_handover":
+        rec = args["record"] if isinstance(args.get("record"), dict) else args
         for k, v in rec.items():
             if isinstance(v, str) and len(v) > MAX_STR_LEN:
                 return f"Record field '{k}' exceeds maximum length of {MAX_STR_LEN}."
         required = ("equipment_id", "issue", "action_taken", "open_risk", "follow_up_due", "owner")
-        missing = [f for f in required if not str(rec.get(f, "")).strip()]
+        missing = [f for f in required if rec.get(f) is None or not str(rec.get(f, "")).strip()]
         if missing:
             return f"Missing required handover fields: {', '.join(missing)}"
         if not _parse_date(str(rec.get("follow_up_due", ""))):
             return "Invalid 'follow_up_due' date format. Use YYYY-MM-DD HH:MM or HH:MM."
+        eq_id = rec.get("equipment_id")
+    else:
+        eq_id = args.get("equipment_id")
 
-    if not eq_id or not equipment_exists(str(eq_id).strip().upper()):
+    if not eq_id or not str(eq_id).strip() or not equipment_exists(str(eq_id).strip().upper()):
         return f"Unknown equipment_id '{eq_id}'. Lookup equipment first."
 
     if tool_name == "create_work_order":
-        prio = str(args.get("priority", "")).lower()
+        prio = str(args.get("priority", "")).strip().lower()
         if prio not in VALID_PRIORITIES:
             return f"Invalid priority '{prio}'. Must be one of {sorted(VALID_PRIORITIES)}."
         due = str(args.get("due", ""))
@@ -131,6 +151,24 @@ class ActionGuard:
     def __init__(self) -> None:
         self._pending: dict[str, PendingAction] = {}
         self._session_action_counts: dict[str, int] = {}
+        self._lock = threading.Lock()
+
+    def _prune_expired_locked(self, now: float, exclude_id: Optional[str] = None) -> None:
+        expired_ids = [
+            pid
+            for pid, p in self._pending.items()
+            if pid != exclude_id and now > p.expires_at
+        ]
+        for pid in expired_ids:
+            self._pending.pop(pid, None)
+
+    def get_pending_session_id(self, pending_id: str) -> Optional[str]:
+        """Return the owning session_id for a non-expired pending action, or None."""
+        now = time.time()
+        with self._lock:
+            self._prune_expired_locked(now)
+            pending = self._pending.get(pending_id)
+            return pending.session_id if pending is not None else None
 
     def propose_action(
         self,
@@ -139,9 +177,24 @@ class ActionGuard:
         args: dict[str, Any],
     ) -> dict[str, Any]:
         settings = get_settings()
-        count = self._session_action_counts.get(session_id, 0)
-        if count >= settings.max_actions_per_session:
-            err = f"Rate limit exceeded: max {settings.max_actions_per_session} write actions per session."
+        now = time.time()
+        with self._lock:
+            self._prune_expired_locked(now)
+            count = self._session_action_counts.get(session_id, 0)
+            pending_for_session = sum(
+                1 for p in self._pending.values() if p.session_id == session_id
+            )
+            if count + pending_for_session >= settings.max_actions_per_session:
+                err = (
+                    f"Rate limit exceeded: max {settings.max_actions_per_session} "
+                    f"write actions/proposals per session."
+                )
+                rate_limited = True
+            else:
+                err = ""
+                rate_limited = False
+
+        if rate_limited:
             log_audit(session_id, "propose_rejected", tool_name=tool_name, payload=args, confirmed=False, result={"error": err})
             return {"accepted": False, "error": err}
 
@@ -150,22 +203,23 @@ class ActionGuard:
             log_audit(session_id, "propose_invalid", tool_name=tool_name, payload=args, confirmed=False, result={"error": validation_err})
             return {"accepted": False, "error": validation_err}
 
-        now = time.time()
+        normalized_args = normalize_write_args(tool_name, args)
         pending_id = f"act-{uuid.uuid4().hex[:8]}"
-        args_hash = compute_args_hash(tool_name, args)
-        readback = _build_readback(tool_name, args)
+        args_hash = compute_args_hash(tool_name, normalized_args)
+        readback = _build_readback(tool_name, normalized_args)
         pending = PendingAction(
             pending_id=pending_id,
             session_id=session_id,
             tool_name=tool_name,
-            args=args,
+            args=normalized_args,
             args_hash=args_hash,
             readback=readback,
             created_at=now,
             expires_at=now + settings.confirmation_ttl_seconds,
         )
-        self._pending[pending_id] = pending
-        log_audit(session_id, "propose_action", tool_name=tool_name, payload=args, result={"pending_id": pending_id})
+        with self._lock:
+            self._pending[pending_id] = pending
+        log_audit(session_id, "propose_action", tool_name=tool_name, payload=normalized_args, result={"pending_id": pending_id})
         return {
             "accepted": True,
             "pending_id": pending_id,
@@ -182,37 +236,70 @@ class ActionGuard:
         executor: Callable[[str, dict[str, Any]], dict[str, Any]],
         expected_hash: Optional[str] = None,
     ) -> dict[str, Any]:
-        pending = self._pending.get(pending_id)
-        if pending is None:
-            err = f"Pending action '{pending_id}' not found."
+        settings = get_settings()
+        now = time.time()
+
+        with self._lock:
+            self._prune_expired_locked(now, exclude_id=pending_id)
+            pending = self._pending.get(pending_id)
+            if pending is None:
+                outcome = "not_found"
+                err = f"Pending action '{pending_id}' not found."
+            elif pending.session_id != session_id:
+                outcome = "session_mismatch"
+                err = "Session mismatch for pending action."
+            elif now > pending.expires_at:
+                self._pending.pop(pending_id, None)
+                ttl = max(1, int(round(pending.expires_at - pending.created_at)))
+                outcome = "expired"
+                err = f"Pending action expired ({ttl}s timeout). Please propose again."
+            else:
+                current_hash = compute_args_hash(pending.tool_name, pending.args)
+                if current_hash != pending.args_hash or (expected_hash is not None and expected_hash != pending.args_hash):
+                    self._pending.pop(pending_id, None)
+                    outcome = "hash_mismatch"
+                    err = "Action hash mismatch; execution blocked."
+                else:
+                    # Atomically remove pending action before releasing lock so it executes at most once.
+                    self._pending.pop(pending_id, None)
+                    if not user_confirmed:
+                        outcome = "cancelled"
+                        err = ""
+                    else:
+                        count = self._session_action_counts.get(session_id, 0)
+                        if count >= settings.max_actions_per_session:
+                            outcome = "rate_limited"
+                            err = f"Rate limit exceeded: max {settings.max_actions_per_session} write actions per session."
+                        else:
+                            self._session_action_counts[session_id] = count + 1
+                            outcome = "execute"
+                            err = ""
+
+        if outcome == "not_found":
             log_audit(session_id, "confirm_rejected", payload={"pending_id": pending_id}, confirmed=False, result={"error": err})
             return {"executed": False, "error": err}
-
-        if pending.session_id != session_id:
-            err = "Session mismatch for pending action."
+        if outcome == "session_mismatch":
             log_audit(session_id, "confirm_rejected", tool_name=pending.tool_name, payload={"pending_id": pending_id}, confirmed=False, result={"error": err})
             return {"executed": False, "error": err}
-
-        if time.time() > pending.expires_at:
-            self._pending.pop(pending_id, None)
-            err = "Pending action expired (60s timeout). Please propose again."
+        if outcome == "expired":
             log_audit(session_id, "confirm_expired", tool_name=pending.tool_name, payload={"pending_id": pending_id}, confirmed=False, result={"error": err})
             return {"executed": False, "error": err}
-
-        current_hash = compute_args_hash(pending.tool_name, pending.args)
-        if current_hash != pending.args_hash or (expected_hash is not None and expected_hash != pending.args_hash):
-            self._pending.pop(pending_id, None)
-            err = "Action hash mismatch; execution blocked."
+        if outcome == "hash_mismatch":
             log_audit(session_id, "confirm_hash_mismatch", tool_name=pending.tool_name, payload={"pending_id": pending_id}, confirmed=False, result={"error": err})
             return {"executed": False, "error": err}
-
-        self._pending.pop(pending_id, None)
-        if not user_confirmed:
+        if outcome == "rate_limited":
+            log_audit(session_id, "confirm_rejected", tool_name=pending.tool_name, payload={"pending_id": pending_id}, confirmed=False, result={"error": err})
+            return {"executed": False, "error": err}
+        if outcome == "cancelled":
             log_audit(session_id, "confirm_cancelled", tool_name=pending.tool_name, payload=pending.args, confirmed=False, result={"cancelled": True})
             return {"executed": False, "cancelled": True, "message": "Action cancelled by user."}
 
-        result = executor(pending.tool_name, pending.args)
-        self._session_action_counts[session_id] = self._session_action_counts.get(session_id, 0) + 1
+        try:
+            result = executor(pending.tool_name, pending.args)
+        except Exception:
+            with self._lock:
+                self._session_action_counts[session_id] = max(0, self._session_action_counts.get(session_id, 1) - 1)
+            raise
         log_audit(session_id, "confirm_executed", tool_name=pending.tool_name, payload=pending.args, confirmed=True, result=result)
         return {"executed": True, "tool": pending.tool_name, "result": result}
 

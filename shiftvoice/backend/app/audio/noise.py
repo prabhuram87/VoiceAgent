@@ -42,6 +42,18 @@ class NoiseSuppressor:
         except Exception:
             self._df_model = None
 
+    @property
+    def active_backend_name(self) -> str:
+        """Return the truthful active backend name for the configured mode."""
+        active_mode = self.mode.lower()
+        if active_mode == "off":
+            return "off"
+        if active_mode == "rnnoise" and self._rnnoise is not None:
+            return "pyrnnoise"
+        if active_mode == "deepfilter" and self._df_model is not None:
+            return "deepfilter"
+        return "spectral-gate"
+
     def process(self, pcm_bytes: bytes, mode_override: str | None = None) -> tuple[bytes, float]:
         """Process 16-bit PCM bytes and return (filtered_bytes, latency_ms)."""
         active_mode = (mode_override or self.mode).lower()
@@ -82,6 +94,11 @@ class NoiseSuppressor:
         gain = np.maximum(0.15, (mag - noise_floor) / (mag + 1e-8))
         cleaned = np.fft.irfft(spec * gain, n=len(samples))
         return cleaned.astype(np.float32)
+
+
+def get_noise_backend_name(mode: str = "off", sample_rate: int = 16000) -> str:
+    """Return the truthful active noise-suppression backend name for a mode."""
+    return NoiseSuppressor(mode=mode, sample_rate=sample_rate).active_backend_name
 
 
 def make_noise_filter(mode: str = "off", sample_rate: int = 16000) -> Callable[[bytes], tuple[bytes, float]]:

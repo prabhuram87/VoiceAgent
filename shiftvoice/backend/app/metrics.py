@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -86,7 +87,51 @@ class MetricsCollector:
 
 
 _global_metrics = MetricsCollector()
+_session_metrics: dict[str, MetricsCollector] = {}
+_metrics_lock = threading.Lock()
 
 
 def get_metrics() -> MetricsCollector:
     return _global_metrics
+
+
+def get_session_metrics(session_id: str) -> MetricsCollector:
+    """Return the MetricsCollector scoped to a specific session_id."""
+    with _metrics_lock:
+        collector = _session_metrics.get(session_id)
+        if collector is None:
+            collector = MetricsCollector()
+            _session_metrics[session_id] = collector
+        return collector
+
+
+def get_aggregate_metrics() -> dict[str, Any]:
+    """Return an aggregate metrics snapshot across all tracked sessions."""
+    with _metrics_lock:
+        collectors = list(_session_metrics.values())
+    if not collectors:
+        return _global_metrics.snapshot()
+
+    agg = MetricsCollector()
+    for c in [_global_metrics, *collectors]:
+        agg.latencies_ms.extend(c.latencies_ms)
+        agg.noise_overheads_ms.extend(c.noise_overheads_ms)
+        agg.interruptions += c.interruptions
+        agg.tool_calls += c.tool_calls
+        agg.confirmations += c.confirmations
+        agg.rejections += c.rejections
+        agg.not_found_refusals += c.not_found_refusals
+        agg.tokens_in += c.tokens_in
+        agg.tokens_out += c.tokens_out
+        agg.audio_tokens_in += c.audio_tokens_in
+        agg.audio_tokens_out += c.audio_tokens_out
+    return agg.snapshot()
+
+
+def clear_session_metrics(session_id: str | None = None) -> None:
+    """Clear metrics for one session or all sessions (useful in tests)."""
+    with _metrics_lock:
+        if session_id is None:
+            _session_metrics.clear()
+        else:
+            _session_metrics.pop(session_id, None)

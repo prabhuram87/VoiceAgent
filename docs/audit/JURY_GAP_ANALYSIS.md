@@ -1,44 +1,22 @@
-# ShiftVoice — Competitor-Level Jury Gap Analysis
+# ShiftVoice — Competitor-Level Jury Gap Analysis (Post-Sprint)
 
-## 1. What Makes ShiftVoice Memorable to Google Cloud Judges
-1. **Real-Time Industrial Voice UX, Not a Text Wrapper:** Native 16 kHz/24 kHz PCM bidirectional streaming with Vertex AI `gemini-live-2.5-flash-native-audio`, server-side semantic VAD, and instant client-side audio queue flush (`flushAudioPlayback()` in `frontend/app.js:76-90`) on barge-in.
-2. **Authentic Shop-Floor Code-Switching:** Handles Hinglish (`dabba sealer`, `shuru wala motor`), Tanglish (`mudal motor`, `kaathu pump`), and English while keeping canonical asset/part IDs (`MTR-L3-014`, `SEN-LBL-OPT`) in English.
-3. **Zero-Trust Write Governance (`ActionGuard`):** Voice AI cannot mutate plant records directly (`registry.py:204-208` hard-blocks direct write calls). Every write requires `propose_action` -> spoken read-back -> `confirm_action` with SHA-256 `args_hash` + 60s TTL + SQLite `audit_log`.
-4. **Closed-Loop Knowledge Flywheel:** Confirming `save_knowledge_entry` persists to SQLite and immediately indexes into vector search (`LocalKnowledgeSearch.add_entry`), making newly resolved fixes retrievable on the very next query.
+## Closed P0 & P1 Items
+- **Closed P0-2 (Demo-blocking UI bugs):** Fixed `app.js` `handover_draft` extraction, `Start Briefing` -> `POST /api/phase` (`BRIEF`), `/api/confirm` Live session sync, and truthful `/health` `noise_backend` display.
+- **Closed P0-3 (Real Vertex AI Embeddings & Eval Tuning):** Rebuilt `data/embeddings.npz` with 3072-dim `gemini-embedding-001` (`embeddings_info.json`), tuned `min_score=0.74` and lexical boost, lifting component eval to **42/42 (100%)**.
+- **Closed P1-1 (ADK & Eval Honesty):** Wired ADK `Agent`/`InMemoryRunner` into `registry.py` and separated `eval/report.md` (Component) from `eval/agent_report.md` (Agent-level, honestly marked `NOT RUN` on `gemini-2.5-flash` 404).
+- **Closed P1-2 & P1-3 (Guardrails, Session Isolation & WS Resilience):** Fixed flat/nested `log_handover` validation, atomic once-only `confirm_action`, 120s TTL, per-session metrics/guard/phase, WS auto-reconnect, and PTT mic preservation.
+- **Closed Live `1007` Crash:** Replaced `send_context_update` with `send_client_content(..., turn_complete=False)` after live Vertex AI testing showed `1007 context_update is not enabled for the project`.
 
-## 2. The One Demonstration That Makes Judges Understand Value Immediately
-**A 30-second Hinglish handover + barge-in + safety-first Tanglish briefing:**
-An outgoing technician speaks Hinglish over line noise (*"Line 3 ka conveyor motor garam ho raha tha..."*); ShiftVoice catches the ambiguity (`MTR-L3-014` vs `MTR-L3-015`), reads back the structured 6-field handover, gets interrupted mid-sentence (*"Haan, confirm karo"*), flushes audio instantly, logs the record, and then briefs the incoming Tanglish technician starting with the critical bypassed safety sensor (`SEN-LBL-OPT`, `handovers.jsonl#HND-201`).
+## Remaining Gaps (Prioritised)
 
-## 3. Biggest Reasons ShiftVoice Might Lose Today
-1. **Zero UGC Score (0 / 10 points):** No demo video, no LinkedIn posts, no technical write-up.
-2. **Unsupported Architecture Claims:** `README.md` claims Google ADK and `gemini-embedding-001`, but `build_adk_tools()` is dead code and `data/embeddings.npz` on disk is 256-dim local hash fallback.
-3. **Visible Live-Demo Bugs:** `app.js:234` fails to populate the "Handover Record (Live)" card on `confirm_action`; `Start Briefing` doesn't switch phase to `BRIEF`; `noiseMode` defaults to `"off"` overriding Cloud Run's `NOISE_FILTER=rnnoise`.
-4. **Weak Eval Rigor & Thresholds:** `eval/run_eval.py` hardcodes Python calls for `handover`/`actions` instead of testing an agent, `unanswerable` refusal is 50% (2/4), and `cross-language` is 66.7% (4/6).
-5. **Ephemeral Cloud Run State:** Local SQLite and `.npz` lose all data on container restart/scale-to-zero.
+### P0 — Must Complete Before Submission
+1. **Record & Publish UGC (10% weight):** Record the 75–90s live Cloud Run demo video and publish the 3 prepared LinkedIn posts in `USER_GENERATED_CONTENT_PLAN.md`.
+2. **Run Live Browser Voice-to-Voice Walkthrough:** Execute `JUDGE_DEMO_SCRIPT.md` end-to-end in Chrome against the updated Cloud Run URL to confirm Hinglish capture, barge-in flush, Tanglish briefing, and cited Q&A.
 
-## 4. Unnecessary Distractions to Avoid
-- Do **not** build custom VAD (Gemini Live's built-in semantic VAD is the right choice).
-- Do **not** build a full SAP PM / Maximo connector before fixing P0 demo bugs, real embeddings, and UGC.
-- Do **not** add complex multi-page dashboards; the single-page 3-column layout is ideal for a 2-minute judge demo.
+### P1 — High Impact
+1. **Enable `gemini-2.5-flash` (or configure an enabled `TEXT_MODEL`):** Re-run `eval/run_eval.py` so `eval/agent_report.md` transitions from `NOT RUN` to live ADK agent scores.
+2. **Persistent Cloud Storage:** Back SQLite/embeddings with GCS or Firestore/Cloud SQL so Cloud Run restarts don't reset handovers/work orders.
 
----
-
-## 5. Prioritised Gaps (P0 / P1 / P2)
-
-### P0 — Must Fix Before Judging / Demo
-- **P0-1 (UGC = 10% weight):** Record a 75–90s live demo video and publish LinkedIn + technical write-up posts.
-- **P0-2 (Demo-breaking UI bugs):** Fix `app.js:234` (`msg.result.result?.handover_draft`), `/api/confirm` -> Live session sync (`inject_text_turn`), `Start Briefing` -> `POST /api/phase` (`BRIEF`), and `noiseMode` sync from `/health`.
-- **P0-3 (Real Vertex AI Embeddings & Eval Tuning):** Rebuild `data/embeddings.npz` using `gemini-embedding-001` (3072-dim), tune `min_score` and lexical boost (`+0.25` in `search.py:74`) to lift `cross-language` and `unanswerable` above 85%.
-- **P0-4 (Live E2E Voice Verification):** Run and record an end-to-end live audio test on Cloud Run covering Hinglish capture, barge-in, Tanglish briefing, and knowledge write-back.
-
-### P1 — High Impact (Credibility & Architecture)
-- **P1-1 (ADK Honesty / Wiring):** Either wire `google-adk` `Runner` into `eval/run_eval.py` (replacing hardcoded `handover`/`actions` calls) and runtime orchestration, or remove the ADK claim from `README.md`.
-- **P1-2 (Guardrail & Session Isolation):** Fix `guard.py:64-76` flat-args `log_handover` validation bypass; raise confirmation TTL to 120–180s for live Q&A; scope `ActionGuard`, `MetricsCollector`, and `POST /api/phase` per `session_id`.
-- **P1-3 (Resilience):** Add WebSocket auto-reconnect in `app.js` and preserve mic stream when toggling Push-to-Talk.
-- **P1-4 (Persistent Cloud Storage):** Back SQLite/embeddings with GCS / Firestore / Vertex AI Vector Search (or pin `--max-instances=1` + Cloud Storage sync for hackathon demo).
-
-### P2 — Polish & Enterprise Hardening
-- **P2-1 (Hygiene):** Remove leftover `shiftvoice/data/shiftvaani.db`, fix `.venv/bin/pytest` shebang, separate dev/test deps (`pytest`) from prod `requirements.txt`, tighten `CORSMiddleware` origins.
-- **P2-2 (Noise Filter Accuracy):** Label the spectral-gate suppressor honestly in UI/docs (or install real `pyrnnoise`), and benchmark with real speech + plant noise instead of a 440 Hz sine wave.
-- **P2-3 (Enterprise Auth & Webhook):** Add Cloud Run IAP/auth or demo token and a real webhook/email adapter for `flag_safety_issue`.
+### P2 — Polish
+1. **Hygiene:** Remove leftover `shiftvoice/data/shiftvaani.db` if still present, separate dev deps (`pytest`) from prod `requirements.txt`, tighten `CORSMiddleware` origins.
+2. **Real Factory Noise & Timing Study:** Benchmark with real >85 dB speech recordings and timed technician comparisons.
