@@ -302,6 +302,7 @@ class LocalKnowledgeSearch:
         self.index_info: dict[str, Any] = {}
         self._fts_index = SQLiteFTS5Index()
         self._known_corpus_ids: set[str] = set()
+        self._query_vec_cache: dict[tuple[str, str], np.ndarray] = {}
         self._load_or_build()
         self._refresh_aux_indexes()
 
@@ -380,6 +381,11 @@ class LocalKnowledgeSearch:
             self.index_info = {}
 
     def _embed_scores(self, q_norm: str) -> np.ndarray:
+        cache_key = (str(self.index_info.get("model_id", "")), q_norm)
+        cached = self._query_vec_cache.get(cache_key)
+        if cached is not None and cached.shape[0] == self.vectors.shape[1]:
+            return self.vectors @ cached
+
         q_vecs, q_info = embed_texts_with_info([q_norm], task_type="RETRIEVAL_QUERY")
         q_vec = q_vecs[0]
         if q_vec.shape[0] != self.vectors.shape[1]:
@@ -395,6 +401,9 @@ class LocalKnowledgeSearch:
             self._refresh_aux_indexes()
             q_vec = embed_texts([q_norm], task_type="RETRIEVAL_QUERY")[0]
             return self.vectors @ q_vec
+        if len(self._query_vec_cache) >= 256:
+            self._query_vec_cache.pop(next(iter(self._query_vec_cache)))
+        self._query_vec_cache[cache_key] = q_vec
         return self.vectors @ q_vec
 
     def search(

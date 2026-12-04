@@ -43,6 +43,9 @@ class Settings(BaseSettings):
     ws_rate_limit_per_min: int = 20
     cors_allowed_origins: str = "http://localhost:8080,http://localhost:8081,https://shiftvoice-929502934701.us-central1.run.app"
     db_path: str = "data/shiftvoice.db"
+    storage_backend: str = "sqlite"
+    database_url: str = ""
+    session_ttl_seconds: int = 3600
     embeddings_path: str = "data/embeddings.npz"
 
     cmms_mode: str = ""

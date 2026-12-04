@@ -12,6 +12,7 @@ Architecture note:
 
 from __future__ import annotations
 
+import asyncio
 import os
 import time
 from typing import Any, Optional
@@ -187,7 +188,8 @@ async def dispatch_tool_call(
         return res
 
     if tool_name == "search_knowledge":
-        res = search_knowledge(
+        res = await asyncio.to_thread(
+            search_knowledge,
             query=str(args.get("query", "")),
             lang=args.get("lang"),
             top_k=int(args.get("top_k", 4)),
