@@ -42,7 +42,22 @@
   const confirmText = $("confirm-text");
   const confirmYesBtn = $("confirm-yes-btn");
   const confirmNoBtn = $("confirm-no-btn");
+  const authTokenInput = $("auth-token-input");
   let currentPendingId = null;
+
+  function getAuthToken() {
+    const val = authTokenInput ? authTokenInput.value.trim() : "";
+    if (val) {
+      try { localStorage.setItem("shiftvoice_token", val); } catch (_) {}
+      return val;
+    }
+    try { return localStorage.getItem("shiftvoice_token") || ""; } catch (_) { return ""; }
+  }
+
+  function authHeaders(extra = {}) {
+    const tok = getAuthToken();
+    return tok ? { ...extra, Authorization: `Bearer ${tok}` } : extra;
+  }
 
   function detectLangTag(text) {
     if (/[\u0900-\u097F]/.test(text) || /\b(hai|nahi|karna|garam|baje|maine|wala|ka)\b/i.test(text)) {
@@ -210,6 +225,10 @@
       if (backend !== "off") {
         serverNoiseBackend = backend;
       }
+      if (data.auth_required && authTokenInput) {
+        authTokenInput.style.display = "inline-block";
+        if (!authTokenInput.value) authTokenInput.value = getAuthToken();
+      }
       noiseMode = filter === "off" ? "off" : serverNoiseBackend;
       updateNoiseButtonUI();
     } catch (_) {}
@@ -218,7 +237,7 @@
   async function setPhase(phase) {
     const res = await fetch("/api/phase", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: authHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({
         phase,
         session_id: currentSessionId,
@@ -244,7 +263,8 @@
 
   async function refreshMetrics() {
     try {
-      const res = await fetch("/api/metrics");
+      const qs = currentSessionId ? `?session_id=${encodeURIComponent(currentSessionId)}` : "";
+      const res = await fetch(`/api/metrics${qs}`, { headers: authHeaders() });
       if (res.ok) {
         updateMetricsUI(await res.json());
       }
@@ -343,7 +363,9 @@
     userInitiatedDisconnect = false;
     const proto = location.protocol === "https:" ? "wss" : "ws";
     const lang = langSelect.value;
-    ws = new WebSocket(`${proto}://${location.host}/ws/voice?lang=${encodeURIComponent(lang)}&ptt=${pttMode}`);
+    const tok = getAuthToken();
+    const tokenParam = tok ? `&token=${encodeURIComponent(tok)}` : "";
+    ws = new WebSocket(`${proto}://${location.host}/ws/voice?lang=${encodeURIComponent(lang)}&ptt=${pttMode}${tokenParam}`);
     ws.binaryType = "arraybuffer";
     ws.onopen = () => {
       reconnectAttempts = 0;
@@ -517,7 +539,7 @@
     const pendingId = currentPendingId;
     const res = await fetch("/api/confirm", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: authHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({
         pending_id: pendingId,
         user_confirmed: true,
@@ -540,7 +562,7 @@
     const pendingId = currentPendingId;
     const res = await fetch("/api/confirm", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: authHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({
         pending_id: pendingId,
         user_confirmed: false,

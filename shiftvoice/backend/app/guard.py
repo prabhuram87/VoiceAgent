@@ -12,7 +12,7 @@ from datetime import datetime
 from typing import Any, Callable, Optional
 
 from backend.app.config import get_settings
-from backend.app.store.db import equipment_exists, log_audit
+from backend.app.store.db import equipment_exists, get_connection, log_audit
 
 ALLOWED_WRITE_TOOLS = {
     "log_handover",
@@ -153,6 +153,83 @@ class ActionGuard:
         self._session_action_counts: dict[str, int] = {}
         self._lock = threading.Lock()
 
+    def _ensure_pending_table(self) -> None:
+        conn = get_connection()
+        try:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS pending_actions (
+                    pending_id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    tool_name TEXT NOT NULL,
+                    args_json TEXT NOT NULL,
+                    args_hash TEXT NOT NULL,
+                    readback TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    expires_at REAL NOT NULL
+                )
+                """
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _save_pending_db(self, pending: PendingAction) -> None:
+        self._ensure_pending_table()
+        conn = get_connection()
+        try:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO pending_actions
+                (pending_id, session_id, tool_name, args_json, args_hash, readback, created_at, expires_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    pending.pending_id,
+                    pending.session_id,
+                    pending.tool_name,
+                    json.dumps(pending.args, sort_keys=True, ensure_ascii=False),
+                    pending.args_hash,
+                    pending.readback,
+                    pending.created_at,
+                    pending.expires_at,
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _load_pending_db(self, pending_id: str) -> Optional[PendingAction]:
+        self._ensure_pending_table()
+        conn = get_connection()
+        try:
+            row = conn.execute(
+                "SELECT * FROM pending_actions WHERE pending_id = ?", (pending_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            return PendingAction(
+                pending_id=row["pending_id"],
+                session_id=row["session_id"],
+                tool_name=row["tool_name"],
+                args=json.loads(row["args_json"]),
+                args_hash=row["args_hash"],
+                readback=row["readback"],
+                created_at=float(row["created_at"]),
+                expires_at=float(row["expires_at"]),
+            )
+        finally:
+            conn.close()
+
+    def _delete_pending_db(self, pending_id: str) -> None:
+        self._ensure_pending_table()
+        conn = get_connection()
+        try:
+            conn.execute("DELETE FROM pending_actions WHERE pending_id = ?", (pending_id,))
+            conn.commit()
+        finally:
+            conn.close()
+
     def _prune_expired_locked(self, now: float, exclude_id: Optional[str] = None) -> None:
         expired_ids = [
             pid
@@ -161,13 +238,28 @@ class ActionGuard:
         ]
         for pid in expired_ids:
             self._pending.pop(pid, None)
+        self._ensure_pending_table()
+        conn = get_connection()
+        try:
+            if exclude_id:
+                conn.execute(
+                    "DELETE FROM pending_actions WHERE expires_at < ? AND pending_id != ?",
+                    (now, exclude_id),
+                )
+            else:
+                conn.execute("DELETE FROM pending_actions WHERE expires_at < ?", (now,))
+            conn.commit()
+        finally:
+            conn.close()
 
     def get_pending_session_id(self, pending_id: str) -> Optional[str]:
         """Return the owning session_id for a non-expired pending action, or None."""
         now = time.time()
         with self._lock:
             self._prune_expired_locked(now)
-            pending = self._pending.get(pending_id)
+            pending = self._pending.get(pending_id) or self._load_pending_db(pending_id)
+            if pending is not None and pending_id not in self._pending:
+                self._pending[pending_id] = pending
             return pending.session_id if pending is not None else None
 
     def propose_action(
@@ -219,6 +311,7 @@ class ActionGuard:
         )
         with self._lock:
             self._pending[pending_id] = pending
+            self._save_pending_db(pending)
         log_audit(session_id, "propose_action", tool_name=tool_name, payload=normalized_args, result={"pending_id": pending_id})
         return {
             "accepted": True,
@@ -241,7 +334,7 @@ class ActionGuard:
 
         with self._lock:
             self._prune_expired_locked(now, exclude_id=pending_id)
-            pending = self._pending.get(pending_id)
+            pending = self._pending.get(pending_id) or self._load_pending_db(pending_id)
             if pending is None:
                 outcome = "not_found"
                 err = f"Pending action '{pending_id}' not found."
@@ -250,6 +343,7 @@ class ActionGuard:
                 err = "Session mismatch for pending action."
             elif now > pending.expires_at:
                 self._pending.pop(pending_id, None)
+                self._delete_pending_db(pending_id)
                 ttl = max(1, int(round(pending.expires_at - pending.created_at)))
                 outcome = "expired"
                 err = f"Pending action expired ({ttl}s timeout). Please propose again."
@@ -257,11 +351,13 @@ class ActionGuard:
                 current_hash = compute_args_hash(pending.tool_name, pending.args)
                 if current_hash != pending.args_hash or (expected_hash is not None and expected_hash != pending.args_hash):
                     self._pending.pop(pending_id, None)
+                    self._delete_pending_db(pending_id)
                     outcome = "hash_mismatch"
                     err = "Action hash mismatch; execution blocked."
                 else:
                     # Atomically remove pending action before releasing lock so it executes at most once.
                     self._pending.pop(pending_id, None)
+                    self._delete_pending_db(pending_id)
                     if not user_confirmed:
                         outcome = "cancelled"
                         err = ""
