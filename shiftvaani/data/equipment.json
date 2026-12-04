@@ -1,0 +1,86 @@
+[
+  {
+    "id": "MTR-L3-014",
+    "name": "Line 3 Infeed Conveyor Motor",
+    "area": "Line 3 - Infeed",
+    "type": "motor",
+    "spare_parts": ["BRG-6205-2RS", "THM-PT100-02", "BLT-M10-SS"]
+  },
+  {
+    "id": "MTR-L3-015",
+    "name": "Line 3 Outfeed Conveyor Motor",
+    "area": "Line 3 - Outfeed",
+    "type": "motor",
+    "spare_parts": ["BRG-6205-2RS", "CPL-JAW-09", "BLT-M10-SS"]
+  },
+  {
+    "id": "CNV-L3-001",
+    "name": "Line 3 Main Belt Conveyor",
+    "area": "Line 3 - Infeed",
+    "type": "conveyor",
+    "spare_parts": ["BLT-PU-300", "RLR-IDL-40", "SEN-PE-18"]
+  },
+  {
+    "id": "SLR-L3-004",
+    "name": "Line 3 Heat Jaw Sealer",
+    "area": "Line 3 - Sealing",
+    "type": "sealer",
+    "spare_parts": ["HTR-CRT-400W", "TC-K-120", "PTFE-TAPE-50"]
+  },
+  {
+    "id": "SLR-L3-005",
+    "name": "Line 3 Rotary Film Sealer",
+    "area": "Line 3 - Sealing",
+    "type": "sealer",
+    "spare_parts": ["PTFE-TAPE-50", "SSR-40A-DC", "BLD-CUT-110"]
+  },
+  {
+    "id": "LBL-L3-002",
+    "name": "Line 3 Front-Back Wrap Labeller",
+    "area": "Line 3 - Labelling",
+    "type": "labeller",
+    "spare_parts": ["SEN-LBL-OPT", "RLR-PINCH-25", "BLT-TIM-5M"]
+  },
+  {
+    "id": "LBL-L3-003",
+    "name": "Line 3 Top Tamper-Seal Labeller",
+    "area": "Line 3 - Labelling",
+    "type": "labeller",
+    "spare_parts": ["SEN-LBL-OPT", "NOZ-AIR-04"]
+  },
+  {
+    "id": "CHK-L3-007",
+    "name": "Line 3 Inline Checkweigher",
+    "area": "Line 3 - QC",
+    "type": "checkweigher",
+    "spare_parts": ["LC-5KG-01", "BLT-PU-150"]
+  },
+  {
+    "id": "COD-L3-008",
+    "name": "Line 3 Inkjet Batch Coder",
+    "area": "Line 3 - Labelling",
+    "type": "coder",
+    "spare_parts": ["FLT-INK-05", "NOZ-COD-60"]
+  },
+  {
+    "id": "PMP-L3-011",
+    "name": "Line 3 Vacuum Pick-and-Place Pump",
+    "area": "Line 3 - Case Pack",
+    "type": "pump",
+    "spare_parts": ["VNE-CARB-08", "FLT-VAC-12"]
+  },
+  {
+    "id": "PRS-L3-006",
+    "name": "Line 3 Pneumatic Carton Erector",
+    "area": "Line 3 - Case Pack",
+    "type": "pneumatic",
+    "spare_parts": ["SLN-52-24V", "CYL-32-100"]
+  },
+  {
+    "id": "SEN-L3-019",
+    "name": "Line 3 Safety Light Curtain",
+    "area": "Line 3 - Outfeed",
+    "type": "safety",
+    "spare_parts": ["LC-EMIT-24V", "CBL-M12-5M"]
+  }
+]

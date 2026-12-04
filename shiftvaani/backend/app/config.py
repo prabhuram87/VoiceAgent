@@ -1,0 +1,50 @@
+import os
+from functools import lru_cache
+from pathlib import Path
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+ROOT_DIR = Path(__file__).resolve().parents[2]
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=str(ROOT_DIR / ".env"),
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    google_genai_use_vertexai: bool = True
+    google_cloud_project: str = ""
+    google_cloud_location: str = "us-central1"
+    gemini_api_key: str = ""
+
+    live_model: str = "gemini-live-2.5-flash-native-audio"
+    text_model: str = "gemini-2.5-flash"
+    embedding_model: str = "gemini-embedding-001"
+
+    input_sample_rate: int = 16000
+    output_sample_rate: int = 24000
+    noise_filter: str = "off"
+
+    min_score: float = 0.35
+    max_actions_per_session: int = 10
+    confirmation_ttl_seconds: int = 60
+    db_path: str = "data/shiftvaani.db"
+    embeddings_path: str = "data/embeddings.npz"
+
+    price_text_in_per_1m: float = 0.15
+    price_text_out_per_1m: float = 0.60
+    price_audio_in_per_1m: float = 1.00
+    price_audio_out_per_1m: float = 4.00
+
+    port: int = 8080
+    log_level: str = "INFO"
+
+    def resolve_path(self, rel_or_abs: str) -> Path:
+        p = Path(rel_or_abs)
+        return p if p.is_absolute() else ROOT_DIR / p
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()

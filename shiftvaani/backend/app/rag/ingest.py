@@ -1,0 +1,179 @@
+"""Document chunking and multilingual embedding ingestion."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Optional
+
+import numpy as np
+
+from backend.app.config import ROOT_DIR, get_settings
+
+logger = logging.getLogger("shiftvaani.rag.ingest")
+
+DATA_DIR = ROOT_DIR / "data"
+
+
+@dataclass
+class KnowledgeChunk:
+    id: str
+    source: str
+    section: str
+    text: str
+    lang: str = "en"
+
+
+def _local_hash_embed(texts: list[str], dim: int = 256) -> np.ndarray:
+    """Deterministic lightweight char-ngram + word fallback embedder for offline mode."""
+    vecs = np.zeros((len(texts), dim), dtype=np.float32)
+    for row_idx, text in enumerate(texts):
+        cleaned = re.sub(r"[^a-z0-9\u0900-\u097f\u0b80-\u0bff\s-]", " ", text.lower())
+        tokens = cleaned.split()
+        features: list[str] = list(tokens)
+        for tok in tokens:
+            if len(tok) >= 3:
+                for i in range(len(tok) - 2):
+                    features.append(tok[i : i + 3])
+        for feat in features:
+            h = int(hashlib.md5(feat.encode("utf-8")).hexdigest()[:8], 16)
+            vecs[row_idx, h % dim] += 1.0
+        norm = np.linalg.norm(vecs[row_idx])
+        if norm > 0:
+            vecs[row_idx] /= norm
+    return vecs
+
+
+def embed_texts(texts: list[str]) -> np.ndarray:
+    """Embed texts using Vertex AI / Gemini embedding model, with offline fallback."""
+    if not texts:
+        return np.zeros((0, 256), dtype=np.float32)
+
+    settings = get_settings()
+    use_api = bool(
+        (settings.google_genai_use_vertexai and settings.google_cloud_project)
+        or settings.gemini_api_key
+    )
+    if use_api:
+        try:
+            from google import genai
+
+            client = (
+                genai.Client(
+                    vertexai=True,
+                    project=settings.google_cloud_project,
+                    location=settings.google_cloud_location,
+                )
+                if settings.google_genai_use_vertexai
+                else genai.Client(api_key=settings.gemini_api_key)
+            )
+            res = client.models.embed_content(
+                model=settings.embedding_model,
+                contents=texts,
+            )
+            arr = np.array([e.values for e in res.embeddings], dtype=np.float32)
+            norms = np.linalg.norm(arr, axis=1, keepdims=True)
+            norms[norms == 0] = 1.0
+            return arr / norms
+        except Exception as exc:
+            logger.warning("Embedding API unavailable (%s); using local fallback embedder.", exc)
+
+    return _local_hash_embed(texts)
+
+
+def load_all_chunks(data_dir: Optional[Path] = None) -> list[KnowledgeChunk]:
+    """Chunk manuals by section, tickets, and handovers into KnowledgeChunks."""
+    d = data_dir or DATA_DIR
+    chunks: list[KnowledgeChunk] = []
+
+    # 1. Manuals
+    manuals_dir = d / "manuals"
+    if manuals_dir.exists():
+        for md_file in sorted(manuals_dir.glob("*.md")):
+            content = md_file.read_text(encoding="utf-8")
+            sections = re.split(r"(?m)^##\s+", content)
+            for sec in sections:
+                sec = sec.strip()
+                if not sec or sec.startswith("# "):
+                    continue
+                lines = sec.splitlines()
+                header = lines[0].strip()
+                sec_id = header.split()[0] if header else "S1"
+                body = "\n".join(lines[1:]).strip()
+                chunks.append(
+                    KnowledgeChunk(
+                        id=f"{md_file.stem}#{sec_id}",
+                        source=md_file.name,
+                        section=sec_id,
+                        text=f"{header}: {body}",
+                        lang="en",
+                    )
+                )
+
+    # 2. Tickets
+    tickets_file = d / "tickets.jsonl"
+    if tickets_file.exists():
+        for line in tickets_file.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            t = json.loads(line)
+            chunks.append(
+                KnowledgeChunk(
+                    id=f"tickets#{t['id']}",
+                    source="tickets.jsonl",
+                    section=t["id"],
+                    text=f"[{t['equipment_id']}] Symptom: {t['symptom']} | Cause: {t['root_cause']} | Fix: {t['fix']}",
+                    lang=t.get("lang", "en"),
+                )
+            )
+
+    # 3. Handovers
+    handovers_file = d / "handovers.jsonl"
+    if handovers_file.exists():
+        for line in handovers_file.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            h = json.loads(line)
+            chunks.append(
+                KnowledgeChunk(
+                    id=f"handovers#{h['id']}",
+                    source="handovers.jsonl",
+                    section=h["id"],
+                    text=f"[{h['equipment_id']}] Issue: {h['issue']} | Action: {h['action_taken']} | Risk: {h['open_risk']}",
+                    lang="en",
+                )
+            )
+
+    return chunks
+
+
+def build_index(
+    data_dir: Optional[Path] = None,
+    embeddings_path: Optional[Path] = None,
+) -> tuple[list[dict[str, Any]], np.ndarray]:
+    """Build and persist the vector index."""
+    settings = get_settings()
+    emb_path = embeddings_path or settings.resolve_path(settings.embeddings_path)
+    emb_path.parent.mkdir(parents=True, exist_ok=True)
+    meta_path = emb_path.with_suffix(".json")
+
+    chunks = load_all_chunks(data_dir)
+    texts = [c.text for c in chunks]
+    vectors = embed_texts(texts)
+    meta = [
+        {"id": c.id, "source": c.source, "section": c.section, "text": c.text, "lang": c.lang}
+        for c in chunks
+    ]
+    np.savez_compressed(str(emb_path), vectors=vectors)
+    meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+    logger.info("Indexed %d knowledge chunks to %s", len(meta), emb_path)
+    return meta, vectors
+
+
+if __name__ == "__main__":
+    m, v = build_index()
+    print(f"Indexed {len(m)} chunks, shape={v.shape}")

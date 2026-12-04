@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ShiftVaani — Voice Shift Handover</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span>ShiftVaani</span>
+      <span id="phase-pill" class="pill phase">IDLE</span>
+      <span id="lang-badge" class="pill">Lang: auto</span>
+      <span id="conn-status" class="pill disconnected">Disconnected</span>
+    </div>
+
+    <div class="controls">
+      <select id="phase-select" aria-label="Phase override">
+        <option value="IDLE">Phase: IDLE</option>
+        <option value="CAPTURE">Phase: CAPTURE</option>
+        <option value="BRIEF">Phase: BRIEF</option>
+        <option value="QUERY">Phase: QUERY</option>
+        <option value="CONFIRM">Phase: CONFIRM</option>
+      </select>
+
+      <select id="lang-select" aria-label="Preferred language">
+        <option value="hi-en">Listener: Hinglish</option>
+        <option value="ta-en">Listener: Tanglish</option>
+        <option value="en">Listener: English</option>
+      </select>
+
+      <button id="mic-mode-btn" type="button">Mic: Open</button>
+      <button id="noise-btn" type="button">Noise Filter: OFF</button>
+      <button id="briefing-btn" type="button">Start Briefing</button>
+      <button id="connect-btn" class="primary" type="button">Connect</button>
+      <button id="mic-btn" class="primary" type="button" disabled>Start Mic</button>
+      <button id="ptt-btn" type="button" style="display:none;">Hold to Talk</button>
+    </div>
+  </header>
+
+  <main class="grid">
+    <!-- Left: Live Transcript -->
+    <section class="col">
+      <div class="card" style="flex:1;">
+        <h2>Live Transcript</h2>
+        <div id="transcript-list" class="transcript-list"></div>
+        <div class="text-bar">
+          <input id="text-input" type="text" placeholder="Type fallback message (Hinglish / Tanglish / English)..." />
+          <button id="send-text-btn" type="button">Send</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Center: Understood As, Sources, Confirmation -->
+    <section class="col">
+      <div class="card">
+        <h2>Understood As</h2>
+        <div id="understood-box" class="kv-list">
+          <div class="kv-key">Equipment</div><div id="u-equipment">—</div>
+          <div class="kv-key">Intent</div><div id="u-intent">—</div>
+          <div class="kv-key">Glossary Match</div><div id="u-glossary">—</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Sources & Citations</h2>
+        <div id="sources-list" class="list-scroll">
+          <div class="item-box">No sources retrieved yet.</div>
+        </div>
+      </div>
+
+      <div id="confirm-card" class="card confirm-card" style="display:none;">
+        <h2>Action Confirmation Required</h2>
+        <div id="confirm-text"></div>
+        <div class="confirm-actions">
+          <button id="confirm-yes-btn" class="success" type="button">YES — Confirm</button>
+          <button id="confirm-no-btn" class="danger" type="button">NO — Cancel</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Right: Action Log, Handover Record, Briefing List -->
+    <section class="col">
+      <div class="card">
+        <h2>Handover Record (Live)</h2>
+        <div id="handover-fields" class="kv-list">
+          <div class="kv-key">Equipment</div><div id="h-equipment">—</div>
+          <div class="kv-key">Issue</div><div id="h-issue">—</div>
+          <div class="kv-key">Action Taken</div><div id="h-action">—</div>
+          <div class="kv-key">Open Risk</div><div id="h-risk">—</div>
+          <div class="kv-key">Follow-up Due</div><div id="h-due">—</div>
+          <div class="kv-key">Owner</div><div id="h-owner">—</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Briefing Items</h2>
+        <div id="briefing-list" class="list-scroll">
+          <div class="item-box">Click "Start Briefing" or say "briefing".</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Action & Audit Log</h2>
+        <div id="action-log" class="list-scroll"></div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer-metrics">
+    <span>Last Latency: <strong id="m-last">— ms</strong></span>
+    <span>Median (p50): <strong id="m-p50">— ms</strong></span>
+    <span>p95: <strong id="m-p95">— ms</strong></span>
+    <span>Noise Overhead: <strong id="m-noise">0 ms</strong></span>
+    <span>Interruptions: <strong id="m-interrupts">0</strong></span>
+    <span>Tokens (In / Out): <strong id="m-tokens">0 / 0</strong></span>
+    <span>Est. Cost: <strong id="m-cost">$0.0000</strong></span>
+  </footer>
+
+  <script src="/app.js"></script>
+</body>
+</html>

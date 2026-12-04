@@ -1,0 +1,8 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.env
+data/shiftvaani.db
+data/embeddings.npz
+data/embeddings.json
