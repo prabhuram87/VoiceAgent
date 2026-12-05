@@ -15,6 +15,8 @@
   let preserveMicOnClose = false;
   let authRequired = false;
   let wsConnecting = false;
+  let liveReady = false;
+  let workletLoaded = false;
   let reconnectAttempts = 0;
   let reconnectTimer = null;
   const MAX_RECONNECT_DELAY_MS = 16000;
@@ -337,19 +339,23 @@
     switch (msg.type) {
       case "session_ready":
         if (msg.session_id) currentSessionId = msg.session_id;
-        connStatus.textContent = "Connected";
-        connStatus.className = "pill connected";
-        micBtn.disabled = false;
+        connStatus.textContent = "Connecting Live...";
+        connStatus.className = "pill";
         syncNoiseFromHealth();
         break;
       case "live_connected":
         if (msg.session_id) currentSessionId = msg.session_id;
+        liveReady = true;
         connStatus.textContent = "Connected";
         connStatus.className = "pill connected";
         micBtn.disabled = false;
         if (ws && ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({ type: "set_noise_filter", mode: noiseMode }));
         }
+        break;
+      case "error":
+        appendTranscript("agent", `[Error] ${msg.message || "Live session error"}`);
+        finalizeTranscript("agent");
         break;
       case "noise_filter":
         if (msg.backend && msg.backend !== "off") {
@@ -480,6 +486,7 @@
       connStatus.textContent = "Connecting Live...";
     };
     ws.onclose = () => {
+      liveReady = false;
       currentSessionId = null;
       connectBtn.textContent = "Connect";
       connStatus.textContent = "Disconnected";
@@ -538,14 +545,17 @@
       audioCtx = new (window.AudioContext || window.webkitAudioContext)();
     }
     if (audioCtx.state === "suspended") await audioCtx.resume();
-    await audioCtx.audioWorklet.addModule("/audio-worklet.js");
+    if (!workletLoaded) {
+      await audioCtx.audioWorklet.addModule("/audio-worklet.js");
+      workletLoaded = true;
+    }
     micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
     const source = audioCtx.createMediaStreamSource(micStream);
     workletNode = new AudioWorkletNode(audioCtx, "pcm-capture-processor", {
       processorOptions: { targetSampleRate: INPUT_RATE },
     });
     workletNode.port.onmessage = (ev) => {
-      if (ws && ws.readyState === WebSocket.OPEN) {
+      if (liveReady && ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 32768) {
         if (!pttMode || pttBtn.classList.contains("ptt-active")) {
           ws.send(ev.data);
         }

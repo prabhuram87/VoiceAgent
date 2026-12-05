@@ -166,7 +166,7 @@ class LiveSessionManager:
                 await self.send_json({"type": "live_connected", "session_id": self.session_id})
 
                 client_task = asyncio.create_task(self._client_to_live_loop(session))
-                live_task = asyncio.create_task(self._live_to_client_loop(session))
+                live_task = asyncio.create_task(self._live_receive_forever(session))
 
                 done, pending = await asyncio.wait(
                     {client_task, live_task},
@@ -216,6 +216,8 @@ class LiveSessionManager:
                         mime_type=f"audio/pcm;rate={self.settings.input_sample_rate}",
                     )
                 )
+                # Yield slightly so buffered bursts do not trigger Gemini Live 1011 rate limit
+                await asyncio.sleep(0.02)
             elif "text" in message and message["text"] is not None:
                 try:
                     data = json.loads(message["text"])
@@ -278,8 +280,13 @@ class LiveSessionManager:
         elif msg_type == "phase_event" and self.on_phase_event:
             await self.on_phase_event(data)
 
+    async def _live_receive_forever(self, session: Any) -> None:
+        """Continuously re-enter session.receive() across turns while the session is active."""
+        while self._running:
+            await self._live_to_client_loop(session)
+
     async def _live_to_client_loop(self, session: Any) -> None:
-        """Receive audio, transcriptions, interruptions, and tool calls from Gemini Live."""
+        """Receive audio, transcriptions, interruptions, and tool calls for one model turn."""
         async for response in session.receive():
             if not self._running:
                 break
