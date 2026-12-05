@@ -84,3 +84,22 @@ def test_health_live_and_ready_endpoints_do_not_expose_secrets(monkeypatch):
         assert "demo_access_token" not in serialized.lower()
         assert "ws_ticket_secret" not in serialized.lower()
         assert "cmms_api_key" not in serialized.lower()
+
+
+def test_deploy_sh_multi_instance_requires_postgres_and_cloud_sql():
+    bad_sqlite = _run_deploy_dry_run({"STORAGE_BACKEND": "sqlite", "MAX_INSTANCES": "2"})
+    assert bad_sqlite.returncode != 0
+    assert "STORAGE_BACKEND=postgres" in bad_sqlite.stderr
+
+    bad_pg = _run_deploy_dry_run({"STORAGE_BACKEND": "postgres", "MAX_INSTANCES": "3"})
+    assert bad_pg.returncode != 0
+    assert "CLOUD_SQL_INSTANCE" in bad_pg.stderr
+
+    ok_pg = _run_deploy_dry_run({
+        "STORAGE_BACKEND": "postgres",
+        "MAX_INSTANCES": "4",
+        "CLOUD_SQL_INSTANCE": "test-project-123:us-central1:shiftvoice-pg",
+        "DATABASE_URL_VERSION": "3",
+    })
+    assert ok_pg.returncode == 0, ok_pg.stderr
+    assert "DATABASE_URL=SHIFTVOICE_DATABASE_URL:3" in ok_pg.stdout

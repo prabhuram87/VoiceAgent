@@ -31,7 +31,7 @@ from backend.app.flow import FlowStateMachine, Phase
 from backend.app.guard import get_action_guard
 from backend.app.live_session import LiveSessionManager
 from backend.app.metrics import get_aggregate_metrics, get_session_metrics
-from backend.app.store.db import get_connection, log_audit
+from backend.app.store.db import log_audit
 from backend.app.store.seed import seed_database
 from backend.app.store.storage import get_storage_backend
 from backend.app.tools.lookup_equipment import get_glossary_resolver
@@ -211,21 +211,17 @@ async def health_ready() -> JSONResponse:
         checks["cmms_config"] = False
 
     try:
-        conn = get_connection()
-        try:
-            conn.execute("SELECT 1").fetchone()
-            checks["database"] = True
-            ensure_outbox_table()
-            conn.execute("SELECT 1 FROM cmms_outbox LIMIT 1").fetchone()
-            checks["outbox"] = True
-        finally:
-            conn.close()
+        db_checks = get_storage_backend().check_readiness()
+        checks.update(db_checks)
     except Exception:
         pass
 
     try:
         backend = get_search_backend()
-        checks["search_index"] = len(getattr(backend, "meta", [])) > 0
+        if hasattr(backend, "check_ready"):
+            checks["search_index"] = bool(backend.check_ready())
+        else:
+            checks["search_index"] = len(getattr(backend, "meta", [])) > 0
     except Exception:
         checks["search_index"] = False
 
@@ -264,53 +260,8 @@ async def api_metrics(
 
 @app.get("/api/floor-state")
 async def api_floor_state(principal: str = Depends(require_api_auth)) -> JSONResponse:
-    """Return real-time Line 3 equipment status, spare parts stock, and work orders from SQLite."""
-    conn = get_connection()
-    try:
-        eq_rows = conn.execute("SELECT id, name, area, type FROM equipment ORDER BY id LIMIT 6").fetchall()
-        open_handovers = conn.execute(
-            "SELECT id, equipment_id, severity, issue, status FROM handovers WHERE status = 'open'"
-        ).fetchall()
-        wo_rows = conn.execute(
-            "SELECT wo_id, equipment_id, summary, priority, due, status FROM work_orders ORDER BY created_at DESC LIMIT 5"
-        ).fetchall()
-        stock_rows = conn.execute(
-            "SELECT part_id, name, qty, bin FROM stock ORDER BY qty ASC, part_id ASC LIMIT 6"
-        ).fetchall()
-        mutations = conn.execute(
-            "SELECT COUNT(*) FROM audit_log WHERE event_type = 'confirm_executed'"
-        ).fetchone()[0]
-
-        sev_by_eq: dict[str, str] = {}
-        for h in open_handovers:
-            eq_id = h["equipment_id"]
-            sev = str(h["severity"]).lower()
-            rank = {"critical": 0, "high": 1, "medium": 2, "low": 3}
-            if eq_id not in sev_by_eq or rank.get(sev, 9) < rank.get(sev_by_eq[eq_id], 9):
-                sev_by_eq[eq_id] = sev
-
-        equipment = [
-            {
-                "id": r["id"],
-                "name": r["name"],
-                "area": r["area"],
-                "type": r["type"],
-                "status": sev_by_eq.get(r["id"], "running").upper(),
-            }
-            for r in eq_rows
-        ]
-        stock = [dict(r) for r in stock_rows]
-        work_orders = [dict(r) for r in wo_rows]
-        return JSONResponse(
-            {
-                "equipment": equipment,
-                "stock": stock,
-                "work_orders": work_orders,
-                "committed_mutations": int(mutations),
-            }
-        )
-    finally:
-        conn.close()
+    """Return real-time Line 3 equipment status, spare parts stock, and work orders from StorageBackend."""
+    return JSONResponse(get_storage_backend().get_floor_state())
 
 
 @app.post("/api/phase")
@@ -421,6 +372,7 @@ async def ws_voice(
     websocket: WebSocket,
     lang: str = Query(default="hi-en"),
     ptt: bool = Query(default=False),
+    session_id: Optional[str] = Query(default=None),
     ticket: Optional[str] = Query(default=None),
     token: Optional[str] = Query(default=None),
 ) -> None:
@@ -458,9 +410,35 @@ async def ws_voice(
         else:
             principal = "dev-anonymous"
 
+    storage = get_storage_backend()
+    initial_phase = _default_flow.phase
+    effective_lang = lang
+    rehydrated_pending: Optional[dict[str, Any]] = None
+    if session_id:
+        persisted = storage.get_session(session_id)
+        if persisted is not None:
+            if persisted.get("owner_principal") != principal:
+                await websocket.close(code=1008, reason="Forbidden")
+                return
+            try:
+                initial_phase = Phase(str(persisted.get("phase") or "IDLE").upper())
+            except ValueError:
+                initial_phase = _default_flow.phase
+            effective_lang = str(persisted.get("listener_lang") or lang)
+            rehydrated_pending = get_action_guard().get_active_pending(session_id)
+        effective_session_id = session_id
+    else:
+        effective_session_id = f"sess-{secrets.token_urlsafe(12)}"
+
     await websocket.accept()
-    session_id = f"sess-{secrets.token_urlsafe(12)}"
-    flow = FlowStateMachine(initial_phase=_default_flow.phase, listener_lang=lang)
+    session_id = effective_session_id
+    flow = FlowStateMachine(initial_phase=initial_phase, listener_lang=effective_lang)
+    sys_instruction = flow.build_system_instruction()
+    if rehydrated_pending is not None:
+        sys_instruction += (
+            f"\n[Reconnected Session] Pending action '{rehydrated_pending['pending_id']}' "
+            f"is awaiting explicit confirmation: {rehydrated_pending['readback']}"
+        )
     metrics = get_session_metrics(session_id)
     noise_fn = make_noise_filter(
         mode=settings.noise_filter,
@@ -493,7 +471,7 @@ async def ws_voice(
     mgr = LiveSessionManager(
         websocket=websocket,
         session_id=session_id,
-        system_instruction=flow.build_system_instruction(),
+        system_instruction=sys_instruction,
         tools=get_live_tool_declarations(),
         tool_executor=tool_exec,
         noise_filter_fn=noise_fn,

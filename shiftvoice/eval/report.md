@@ -4,7 +4,7 @@
 
 - **Total cases:** 50
 - **Overall pass:** 50/50 (100.0%)
-- **Component latency:** p50 = 2415.67 ms, p95 = 2929.9 ms (n=50)
+- **Component latency:** p50 = 2415.42 ms, p95 = 2817.81 ms (n=50)
 - **Retrieval backend:** `LocalKnowledgeSearch`
 - **Flow state machine check:** PASS (final_phase=QUERY)
 
@@ -24,7 +24,7 @@
 | Condition | Noise RMS | Filter Latency (ms) |
 | --- | ---: | ---: |
 | SNR 5 dB (Filter OFF) | 0.1779 | 0.0 |
-| SNR 5 dB (Spectral Gate ON) | 0.1461 | 9.115 |
+| SNR 5 dB (Spectral Gate ON) | 0.1461 | 9.008 |
 
 ## Top Failures
 

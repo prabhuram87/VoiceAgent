@@ -12,7 +12,7 @@ from backend.app.cmms.base import (
     ENTITY_SPARE_RESERVATION,
     ENTITY_WORK_ORDER,
 )
-from backend.app.store.db import get_connection, utc_now_iso
+from backend.app.store.storage import get_storage_backend
 
 _SANDBOX_MIRROR_DDL = """
 CREATE TABLE IF NOT EXISTS cmms_sandbox_mirror (
@@ -42,12 +42,7 @@ class SandboxCMMSProvider:
         self._db_path = db_path
 
     def _ensure_table(self) -> None:
-        conn = get_connection(self._db_path)
-        try:
-            conn.executescript(_SANDBOX_MIRROR_DDL)
-            conn.commit()
-        finally:
-            conn.close()
+        get_storage_backend(db_path=self._db_path).init_schema()
 
     def _upsert_mirror(
         self,
@@ -59,56 +54,21 @@ class SandboxCMMSProvider:
         idempotency_key: str,
         correlation_id: str,
     ) -> CMMSSyncResult:
-        self._ensure_table()
-        external_id = _deterministic_external_id(prefix, idempotency_key)
-        payload_json = json.dumps(payload, sort_keys=True, ensure_ascii=False)
-        conn = get_connection(self._db_path)
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            existing = conn.execute(
-                "SELECT external_id FROM cmms_sandbox_mirror WHERE idempotency_key = ?",
-                (idempotency_key,),
-            ).fetchone()
-            if existing is not None:
-                conn.commit()
-                return CMMSSyncResult(
-                    ok=True,
-                    external_id=str(existing["external_id"]),
-                    retryable=False,
-                    error=None,
-                    status_code=200,
-                    provider=self.provider_name,
-                )
-
-            conn.execute(
-                """
-                INSERT INTO cmms_sandbox_mirror (
-                    external_id, entity_type, local_id, idempotency_key,
-                    correlation_id, provider, payload_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    external_id,
-                    entity_type,
-                    local_id,
-                    idempotency_key,
-                    correlation_id,
-                    self.provider_name,
-                    payload_json,
-                    utc_now_iso(),
-                ),
-            )
-            conn.commit()
-            return CMMSSyncResult(
-                ok=True,
-                external_id=external_id,
-                retryable=False,
-                error=None,
-                status_code=201,
-                provider=self.provider_name,
-            )
-        finally:
-            conn.close()
+        res = get_storage_backend(db_path=self._db_path).sandbox_mirror_upsert(
+            entity_type=entity_type,
+            local_id=local_id,
+            idempotency_key=idempotency_key,
+            correlation_id=correlation_id,
+            payload=payload,
+        )
+        return CMMSSyncResult(
+            ok=True,
+            external_id=str(res["external_id"]),
+            retryable=False,
+            error=None,
+            status_code=201,
+            provider=self.provider_name,
+        )
 
     def sync_work_order(
         self,
@@ -148,31 +108,7 @@ class SandboxCMMSProvider:
         )
 
     def list_mirror(self, entity_type: Optional[str] = None, limit: int = 100) -> list[dict[str, Any]]:
-        self._ensure_table()
-        conn = get_connection(self._db_path)
-        try:
-            if entity_type:
-                rows = conn.execute(
-                    "SELECT * FROM cmms_sandbox_mirror WHERE entity_type = ? ORDER BY created_at DESC LIMIT ?",
-                    (entity_type, limit),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT * FROM cmms_sandbox_mirror ORDER BY created_at DESC LIMIT ?",
-                    (limit,),
-                ).fetchall()
-            return [
-                {
-                    "external_id": row["external_id"],
-                    "entity_type": row["entity_type"],
-                    "local_id": row["local_id"],
-                    "idempotency_key": row["idempotency_key"],
-                    "correlation_id": row["correlation_id"],
-                    "provider": row["provider"],
-                    "payload": json.loads(row["payload_json"]),
-                    "created_at": row["created_at"],
-                }
-                for row in rows
-            ]
-        finally:
-            conn.close()
+        return get_storage_backend(db_path=self._db_path).list_sandbox_mirror(
+            entity_type=entity_type,
+            limit=limit,
+        )
