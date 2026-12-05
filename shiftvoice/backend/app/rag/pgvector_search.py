@@ -8,7 +8,7 @@ import re
 from typing import Any, Optional
 
 from backend.app.config import get_settings
-from backend.app.rag.ingest import embed_texts_with_info, load_corpus_chunks
+from backend.app.rag.ingest import embed_texts_with_info, load_all_chunks
 from backend.app.rag.search import _EXPLICIT_EQ_ID_RE, _TICKET_HANDOVER_RE, analyze_query
 
 logger = logging.getLogger("shiftvoice.rag.pgvector")
@@ -80,8 +80,8 @@ class PostgresPgvectorSearch:
 
     def rebuild(self) -> None:
         """Rebuild all corpus chunks into PostgreSQL knowledge_vectors atomically."""
-        chunks = load_corpus_chunks()
-        texts = [c["text"] for c in chunks]
+        chunks = load_all_chunks()
+        texts = [c.text for c in chunks]
         vectors, info = embed_texts_with_info(texts, task_type="RETRIEVAL_DOCUMENT")
         dims = int(vectors.shape[1]) if vectors.ndim == 2 else 0
         model_id = str(info.get("model_id", "local_hash_256"))
@@ -90,8 +90,8 @@ class PostgresPgvectorSearch:
             with conn.cursor() as cur:
                 cur.execute("DELETE FROM knowledge_vectors")
                 for chunk, vec in zip(chunks, vectors):
-                    cid = hashlib.sha256(f"{chunk['source']}#{chunk['section']}".encode("utf-8")).hexdigest()[:16]
-                    eq_ids = _EXPLICIT_EQ_ID_RE.findall(chunk["text"].upper())
+                    cid = hashlib.sha256(f"{chunk.source}#{chunk.section}".encode("utf-8")).hexdigest()[:16]
+                    eq_ids = _EXPLICIT_EQ_ID_RE.findall(chunk.text.upper())
                     eq_id = eq_ids[0] if eq_ids else None
                     cur.execute(
                         """
@@ -106,7 +106,7 @@ class PostgresPgvectorSearch:
                             version = knowledge_vectors.version + 1,
                             updated_at = NOW()
                         """,
-                        (cid, eq_id, chunk["source"], chunk["section"], chunk["text"], chunk.get("lang", "en"), _vec_literal(vec), model_id, dims),
+                        (cid, eq_id, chunk.source, chunk.section, chunk.text, chunk.lang or "en", _vec_literal(vec), model_id, dims),
                     )
             conn.commit()
         self.index_info = {
@@ -117,7 +117,7 @@ class PostgresPgvectorSearch:
         }
         known: set[str] = set()
         for c in chunks:
-            known.update(_EXPLICIT_EQ_ID_RE.findall(c["text"].upper()))
+            known.update(_EXPLICIT_EQ_ID_RE.findall(c.text.upper()))
         self._known_corpus_ids = known
 
     def check_ready(self) -> bool:
