@@ -13,7 +13,8 @@ from datetime import datetime
 from typing import Any, Callable, Optional
 
 from backend.app.config import get_settings
-from backend.app.store.db import equipment_exists, get_connection, log_audit
+from backend.app.store.db import equipment_exists, log_audit
+from backend.app.store.storage import get_storage_backend
 
 ALLOWED_WRITE_TOOLS = {
     "log_handover",
@@ -24,17 +25,6 @@ ALLOWED_WRITE_TOOLS = {
 VALID_PRIORITIES = {"low", "medium", "high", "critical"}
 MAX_STR_LEN = 500
 VALID_ACTION_STATUSES = {"PENDING", "PROCESSING", "COMPLETED", "FAILED", "CANCELLED", "EXPIRED"}
-
-_PENDING_ACTION_MIGRATIONS: tuple[tuple[str, str], ...] = (
-    ("status", "TEXT NOT NULL DEFAULT 'PENDING'"),
-    ("processing_started_at", "REAL"),
-    ("lease_expires_at", "REAL"),
-    ("completed_at", "REAL"),
-    ("attempt_count", "INTEGER NOT NULL DEFAULT 0"),
-    ("idempotency_key", "TEXT"),
-    ("result_json", "TEXT"),
-    ("error_text", "TEXT"),
-)
 
 
 @dataclass
@@ -195,211 +185,53 @@ class ActionGuard:
         self._lock = threading.Lock()
 
     def _ensure_pending_table(self) -> None:
-        conn = get_connection()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS pending_actions (
-                    pending_id TEXT PRIMARY KEY,
-                    session_id TEXT NOT NULL,
-                    tool_name TEXT NOT NULL,
-                    args_json TEXT NOT NULL,
-                    args_hash TEXT NOT NULL,
-                    readback TEXT NOT NULL,
-                    created_at REAL NOT NULL,
-                    expires_at REAL NOT NULL,
-                    status TEXT NOT NULL DEFAULT 'PENDING',
-                    processing_started_at REAL,
-                    lease_expires_at REAL,
-                    completed_at REAL,
-                    attempt_count INTEGER NOT NULL DEFAULT 0,
-                    idempotency_key TEXT,
-                    result_json TEXT,
-                    error_text TEXT
-                )
-                """
-            )
-            existing_cols = {
-                row["name"]
-                for row in conn.execute("PRAGMA table_info(pending_actions)").fetchall()
-            }
-            for col_name, col_def in _PENDING_ACTION_MIGRATIONS:
-                if col_name not in existing_cols:
-                    conn.execute(f"ALTER TABLE pending_actions ADD COLUMN {col_name} {col_def}")
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS session_action_counts (
-                    session_id TEXT PRIMARY KEY,
-                    action_count INTEGER NOT NULL DEFAULT 0
-                )
-                """
-            )
-            conn.commit()
-        finally:
-            conn.close()
+        get_storage_backend().ensure_pending_actions_schema()
 
-    def _row_to_pending(self, row: Any) -> PendingAction:
-        keys = row.keys() if hasattr(row, "keys") else ()
+    @staticmethod
+    def _dict_to_pending(d: dict[str, Any]) -> PendingAction:
         return PendingAction(
-            pending_id=row["pending_id"],
-            session_id=row["session_id"],
-            tool_name=row["tool_name"],
-            args=json.loads(row["args_json"]),
-            args_hash=row["args_hash"],
-            readback=row["readback"],
-            created_at=float(row["created_at"]),
-            expires_at=float(row["expires_at"]),
-            status=str(row["status"]) if "status" in keys and row["status"] else "PENDING",
-            idempotency_key=row["idempotency_key"] if "idempotency_key" in keys else None,
+            pending_id=d["pending_id"],
+            session_id=d["session_id"],
+            tool_name=d["tool_name"],
+            args=d["args"],
+            args_hash=d["args_hash"],
+            readback=d["readback"],
+            created_at=float(d["created_at"]),
+            expires_at=float(d["expires_at"]),
+            status=str(d.get("status") or "PENDING"),
+            idempotency_key=d.get("idempotency_key"),
         )
 
-    def _save_pending_db(self, pending: PendingAction) -> None:
-        self._ensure_pending_table()
-        conn = get_connection()
-        try:
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO pending_actions
-                (pending_id, session_id, tool_name, args_json, args_hash, readback, created_at, expires_at, status, idempotency_key)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    pending.pending_id,
-                    pending.session_id,
-                    pending.tool_name,
-                    json.dumps(pending.args, sort_keys=True, ensure_ascii=False),
-                    pending.args_hash,
-                    pending.readback,
-                    pending.created_at,
-                    pending.expires_at,
-                    pending.status,
-                    pending.idempotency_key or f"idem-{pending.pending_id}",
-                ),
-            )
-            conn.commit()
-        finally:
-            conn.close()
-
-    def _load_pending_db(self, pending_id: str) -> Optional[PendingAction]:
-        self._ensure_pending_table()
-        conn = get_connection()
-        try:
-            row = conn.execute(
-                "SELECT * FROM pending_actions WHERE pending_id = ?", (pending_id,)
-            ).fetchone()
-            if row is None:
-                return None
-            return self._row_to_pending(row)
-        finally:
-            conn.close()
-
-    def _delete_pending_db(self, pending_id: str) -> None:
-        self._ensure_pending_table()
-        conn = get_connection()
-        try:
-            conn.execute("DELETE FROM pending_actions WHERE pending_id = ?", (pending_id,))
-            conn.commit()
-        finally:
-            conn.close()
-
     def _prune_expired_locked(self, now: float, exclude_id: Optional[str] = None) -> None:
-        expired_ids = [
-            pid
-            for pid, p in self._pending.items()
-            if pid != exclude_id and now > p.expires_at
-        ]
+        expired_ids = [pid for pid, p in self._pending.items() if pid != exclude_id and now > p.expires_at]
         for pid in expired_ids:
             self._pending.pop(pid, None)
-        self._ensure_pending_table()
-        conn = get_connection()
-        try:
-            if exclude_id:
-                conn.execute(
-                    "UPDATE pending_actions SET status = 'EXPIRED', completed_at = ? WHERE status = 'PENDING' AND expires_at < ? AND pending_id != ?",
-                    (now, now, exclude_id),
-                )
-            else:
-                conn.execute(
-                    "UPDATE pending_actions SET status = 'EXPIRED', completed_at = ? WHERE status = 'PENDING' AND expires_at < ?",
-                    (now, now),
-                )
-            conn.commit()
-        finally:
-            conn.close()
+        get_storage_backend().prune_expired_pending_actions(now, exclude_id=exclude_id)
 
     def get_active_pending(self, session_id: str) -> Optional[dict[str, Any]]:
         """Return the latest non-expired PENDING action for session_id, or None."""
         now = time.time()
         with self._lock:
             self._prune_expired_locked(now)
-            conn = get_connection()
-            try:
-                row = conn.execute(
-                    """
-                    SELECT pending_id, tool_name, readback, expires_at
-                    FROM pending_actions
-                    WHERE session_id = ? AND status = 'PENDING' AND expires_at >= ?
-                    ORDER BY created_at DESC
-                    LIMIT 1
-                    """,
-                    (session_id, now),
-                ).fetchone()
-                if row is None:
-                    return None
-                return {
-                    "pending_id": row["pending_id"],
-                    "tool_name": row["tool_name"],
-                    "readback": row["readback"],
-                    "expires_at": float(row["expires_at"]),
-                }
-            finally:
-                conn.close()
+            return get_storage_backend().get_active_pending_action(session_id, now)
 
     def get_pending_session_id(self, pending_id: str) -> Optional[str]:
         """Return the owning session_id for a non-expired PENDING action, or None."""
         now = time.time()
         with self._lock:
             self._prune_expired_locked(now)
-            pending = self._load_pending_db(pending_id)
-            if pending is None or pending.status != "PENDING" or now > pending.expires_at:
+            data = get_storage_backend().get_pending_action(pending_id)
+            if data is None or data["status"] != "PENDING" or now > data["expires_at"]:
                 self._pending.pop(pending_id, None)
                 return None
+            pending = self._dict_to_pending(data)
             if pending_id not in self._pending:
                 self._pending[pending_id] = pending
             return pending.session_id
 
     def get_action_status(self, pending_id: str) -> Optional[dict[str, Any]]:
         """Inspect durable lifecycle state for a pending_id."""
-        self._ensure_pending_table()
-        conn = get_connection()
-        try:
-            row = conn.execute(
-                "SELECT * FROM pending_actions WHERE pending_id = ?",
-                (pending_id,),
-            ).fetchone()
-            if row is None:
-                return None
-            return {
-                "pending_id": row["pending_id"],
-                "session_id": row["session_id"],
-                "tool_name": row["tool_name"],
-                "args": json.loads(row["args_json"]),
-                "args_hash": row["args_hash"],
-                "readback": row["readback"],
-                "status": row["status"],
-                "created_at": float(row["created_at"]),
-                "expires_at": float(row["expires_at"]),
-                "processing_started_at": float(row["processing_started_at"]) if row["processing_started_at"] is not None else None,
-                "lease_expires_at": float(row["lease_expires_at"]) if row["lease_expires_at"] is not None else None,
-                "completed_at": float(row["completed_at"]) if row["completed_at"] is not None else None,
-                "attempt_count": int(row["attempt_count"] or 0),
-                "idempotency_key": row["idempotency_key"],
-                "result": json.loads(row["result_json"]) if row["result_json"] else None,
-                "error_text": row["error_text"],
-            }
-        finally:
-            conn.close()
+        return get_storage_backend().get_pending_action(pending_id)
 
     def propose_action(
         self,
@@ -433,60 +265,27 @@ class ActionGuard:
             idempotency_key=idempotency_key,
         )
 
-        self._ensure_pending_table()
         with self._lock:
-            conn = get_connection()
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                conn.execute(
-                    "UPDATE pending_actions SET status = 'EXPIRED', completed_at = ? WHERE status = 'PENDING' AND expires_at < ?",
-                    (now, now),
-                )
-                row_cnt = conn.execute(
-                    "SELECT action_count FROM session_action_counts WHERE session_id = ?",
-                    (session_id,),
-                ).fetchone()
-                executed_count = int(row_cnt["action_count"]) if row_cnt else 0
-                pending_for_session = int(
-                    conn.execute(
-                        "SELECT COUNT(*) FROM pending_actions WHERE session_id = ? AND status = 'PENDING'",
-                        (session_id,),
-                    ).fetchone()[0]
-                )
-                if executed_count + pending_for_session >= settings.max_actions_per_session:
-                    conn.rollback()
-                    err = (
-                        f"Rate limit exceeded: max {settings.max_actions_per_session} "
-                        f"write actions/proposals per session."
-                    )
-                    rate_limited = True
-                else:
-                    conn.execute(
-                        """
-                        INSERT INTO pending_actions
-                        (pending_id, session_id, tool_name, args_json, args_hash, readback, created_at, expires_at, status, attempt_count, idempotency_key)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', 0, ?)
-                        """,
-                        (
-                            pending.pending_id,
-                            pending.session_id,
-                            pending.tool_name,
-                            json.dumps(pending.args, sort_keys=True, ensure_ascii=False),
-                            pending.args_hash,
-                            pending.readback,
-                            pending.created_at,
-                            pending.expires_at,
-                            idempotency_key,
-                        ),
-                    )
-                    conn.commit()
-                    self._pending[pending_id] = pending
-                    rate_limited = False
-                    err = ""
-            finally:
-                conn.close()
+            accepted = get_storage_backend().propose_pending_action(
+                pending_id=pending.pending_id,
+                session_id=pending.session_id,
+                tool_name=pending.tool_name,
+                args_json=json.dumps(pending.args, sort_keys=True, ensure_ascii=False),
+                args_hash=pending.args_hash,
+                readback=pending.readback,
+                created_at=pending.created_at,
+                expires_at=pending.expires_at,
+                idempotency_key=idempotency_key,
+                max_actions_per_session=settings.max_actions_per_session,
+            )
+            if accepted:
+                self._pending[pending_id] = pending
 
-        if rate_limited:
+        if not accepted:
+            err = (
+                f"Rate limit exceeded: max {settings.max_actions_per_session} "
+                f"write actions/proposals per session."
+            )
             log_audit(session_id, "propose_rejected", tool_name=tool_name, payload=args, confirmed=False, result={"error": err})
             return {"accepted": False, "error": err}
 
@@ -502,43 +301,21 @@ class ActionGuard:
     def _record_execution_success(self, pending_id: str, result: dict[str, Any]) -> None:
         done_at = time.time()
         with self._lock:
-            conn = get_connection()
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                conn.execute(
-                    """
-                    UPDATE pending_actions
-                    SET status = 'COMPLETED', completed_at = ?, result_json = ?, error_text = NULL
-                    WHERE pending_id = ? AND status = 'PROCESSING'
-                    """,
-                    (done_at, json.dumps(result, ensure_ascii=False), pending_id),
-                )
-                conn.commit()
-            finally:
-                conn.close()
+            get_storage_backend().complete_pending_action(
+                pending_id=pending_id,
+                result_json=json.dumps(result, ensure_ascii=False),
+                completed_at=done_at,
+            )
 
     def _record_execution_failure(self, session_id: str, pending_id: str, error_text: str) -> None:
         fail_at = time.time()
         with self._lock:
-            conn = get_connection()
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                cur = conn.execute(
-                    """
-                    UPDATE pending_actions
-                    SET status = 'FAILED', completed_at = ?, error_text = ?
-                    WHERE pending_id = ? AND status = 'PROCESSING'
-                    """,
-                    (fail_at, error_text, pending_id),
-                )
-                if cur.rowcount == 1:
-                    conn.execute(
-                        "UPDATE session_action_counts SET action_count = MAX(0, action_count - 1) WHERE session_id = ?",
-                        (session_id,),
-                    )
-                conn.commit()
-            finally:
-                conn.close()
+            get_storage_backend().fail_pending_action(
+                session_id=session_id,
+                pending_id=pending_id,
+                error_text=error_text,
+                failed_at=fail_at,
+            )
 
     def confirm_action(
         self,
@@ -551,142 +328,28 @@ class ActionGuard:
         """Atomically claim a lease on a PENDING action and execute it, or reject/cancel cleanly."""
         settings = get_settings()
         now = time.time()
-        self._ensure_pending_table()
-
-        pending: Optional[PendingAction] = None
-        outcome = "not_found"
-        err = ""
 
         with self._lock:
-            conn = get_connection()
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                conn.execute(
-                    "UPDATE pending_actions SET status = 'EXPIRED', completed_at = ? WHERE status = 'PENDING' AND expires_at < ? AND pending_id != ?",
-                    (now, now, pending_id),
-                )
-                row = conn.execute(
-                    "SELECT * FROM pending_actions WHERE pending_id = ?",
-                    (pending_id,),
-                ).fetchone()
-                if row is None:
-                    conn.commit()
-                    self._pending.pop(pending_id, None)
-                    outcome = "not_found"
-                    err = f"Pending action '{pending_id}' not found."
-                else:
-                    pending = self._row_to_pending(row)
-                    mem_pending = self._pending.get(pending_id)
-                    effective_expires = (
-                        min(pending.expires_at, mem_pending.expires_at)
-                        if mem_pending is not None
-                        else pending.expires_at
-                    )
-                    if pending.session_id != session_id:
-                        conn.commit()
-                        outcome = "session_mismatch"
-                        err = "Session mismatch for pending action."
-                    elif pending.status == "COMPLETED":
-                        conn.commit()
-                        self._pending.pop(pending_id, None)
-                        outcome = "already_completed"
-                        err = "Pending action already completed."
-                    elif pending.status == "PROCESSING":
-                        conn.commit()
-                        self._pending.pop(pending_id, None)
-                        outcome = "processing"
-                        err = "Pending action is currently processing."
-                    elif pending.status in ("FAILED", "CANCELLED", "EXPIRED"):
-                        conn.commit()
-                        self._pending.pop(pending_id, None)
-                        outcome = f"terminal_{pending.status.lower()}"
-                        err = f"Pending action cannot be confirmed (status: {pending.status})."
-                    elif now > effective_expires:
-                        conn.execute(
-                            "UPDATE pending_actions SET status = 'EXPIRED', completed_at = ? WHERE pending_id = ? AND status = 'PENDING'",
-                            (now, pending_id),
-                        )
-                        conn.commit()
-                        self._pending.pop(pending_id, None)
-                        ttl = max(1, int(round(effective_expires - pending.created_at)))
-                        outcome = "expired"
-                        err = f"Pending action expired ({ttl}s timeout). Please propose again."
-                    else:
-                        current_hash = compute_args_hash(pending.tool_name, pending.args)
-                        if current_hash != pending.args_hash or (expected_hash is not None and expected_hash != pending.args_hash):
-                            conn.execute(
-                                "UPDATE pending_actions SET status = 'CANCELLED', completed_at = ?, error_text = ? WHERE pending_id = ? AND status = 'PENDING'",
-                                (now, "Action hash mismatch; execution blocked.", pending_id),
-                            )
-                            conn.commit()
-                            self._pending.pop(pending_id, None)
-                            outcome = "hash_mismatch"
-                            err = "Action hash mismatch; execution blocked."
-                        elif not user_confirmed:
-                            cur = conn.execute(
-                                "UPDATE pending_actions SET status = 'CANCELLED', completed_at = ? WHERE pending_id = ? AND session_id = ? AND status = 'PENDING'",
-                                (now, pending_id, session_id),
-                            )
-                            conn.commit()
-                            self._pending.pop(pending_id, None)
-                            outcome = "cancelled" if cur.rowcount == 1 else "not_found"
-                            if outcome == "not_found":
-                                err = f"Pending action '{pending_id}' not found."
-                        else:
-                            row_cnt = conn.execute(
-                                "SELECT action_count FROM session_action_counts WHERE session_id = ?",
-                                (session_id,),
-                            ).fetchone()
-                            count = int(row_cnt["action_count"]) if row_cnt else 0
-                            if count >= settings.max_actions_per_session:
-                                conn.commit()
-                                outcome = "rate_limited"
-                                err = f"Rate limit exceeded: max {settings.max_actions_per_session} write actions per session."
-                            else:
-                                lease_expires_at = now + settings.action_lease_seconds
-                                cur = conn.execute(
-                                    """
-                                    UPDATE pending_actions
-                                    SET status = 'PROCESSING',
-                                        processing_started_at = ?,
-                                        lease_expires_at = ?,
-                                        attempt_count = COALESCE(attempt_count, 0) + 1
-                                    WHERE pending_id = ? AND session_id = ? AND status = 'PENDING'
-                                    """,
-                                    (now, lease_expires_at, pending_id, session_id),
-                                )
-                                if cur.rowcount != 1:
-                                    conn.commit()
-                                    self._pending.pop(pending_id, None)
-                                    outcome = "already_claimed"
-                                    err = f"Pending action '{pending_id}' could not be claimed."
-                                else:
-                                    conn.execute(
-                                        """
-                                        INSERT INTO session_action_counts (session_id, action_count)
-                                        VALUES (?, 1)
-                                        ON CONFLICT(session_id) DO UPDATE SET action_count = action_count + 1
-                                        """,
-                                        (session_id,),
-                                    )
-                                    conn.commit()
-                                    self._pending.pop(pending_id, None)
-                                    outcome = "execute"
-            finally:
-                conn.close()
+            mem_pending = self._pending.get(pending_id)
+            outcome, data, err = get_storage_backend().claim_pending_action_for_confirm(
+                pending_id=pending_id,
+                session_id=session_id,
+                now=now,
+                lease_seconds=settings.action_lease_seconds,
+                max_actions_per_session=settings.max_actions_per_session,
+                user_confirmed=user_confirmed,
+                expected_hash=expected_hash,
+                mem_expires_at=mem_pending.expires_at if mem_pending is not None else None,
+                compute_hash_fn=compute_args_hash,
+            )
+            pending = self._dict_to_pending(data) if data is not None else None
+            if outcome != "session_mismatch":
+                self._pending.pop(pending_id, None)
 
         if outcome == "already_completed":
-            log_audit(session_id, "confirm_rejected", tool_name=pending.tool_name if pending else None, payload={"pending_id": pending_id}, confirmed=False, result={"error": err})
             return {"executed": False, "error": err, "already_completed": True}
-        if outcome in ("not_found", "session_mismatch", "processing", "already_claimed", "rate_limited") or outcome.startswith("terminal_"):
-            event = "confirm_rejected"
-            log_audit(session_id, event, tool_name=pending.tool_name if pending else None, payload={"pending_id": pending_id}, confirmed=False, result={"error": err})
-            return {"executed": False, "error": err}
-        if outcome == "expired":
-            log_audit(session_id, "confirm_expired", tool_name=pending.tool_name if pending else None, payload={"pending_id": pending_id}, confirmed=False, result={"error": err})
-            return {"executed": False, "error": err}
-        if outcome == "hash_mismatch":
-            log_audit(session_id, "confirm_hash_mismatch", tool_name=pending.tool_name if pending else None, payload={"pending_id": pending_id}, confirmed=False, result={"error": err})
+        if outcome not in ("claimed", "cancelled"):
+            log_audit(session_id, "confirm_rejected", tool_name=pending.tool_name if pending else None, payload={"pending_id": pending_id}, confirmed=False, result={"error": err})
             return {"executed": False, "error": err}
         if outcome == "cancelled":
             assert pending is not None
@@ -708,52 +371,10 @@ class ActionGuard:
     def reconcile_stale_actions(self, now: Optional[float] = None) -> list[dict[str, Any]]:
         """Transition expired PROCESSING leases to FAILED so they can be reconciled safely."""
         check_now = time.time() if now is None else now
-        self._ensure_pending_table()
-        reconciled: list[dict[str, Any]] = []
         with self._lock:
-            conn = get_connection()
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                rows = conn.execute(
-                    """
-                    SELECT pending_id, session_id, tool_name, lease_expires_at, attempt_count, idempotency_key
-                    FROM pending_actions
-                    WHERE status = 'PROCESSING' AND lease_expires_at IS NOT NULL AND lease_expires_at < ?
-                    """,
-                    (check_now,),
-                ).fetchall()
-                for row in rows:
-                    cur = conn.execute(
-                        """
-                        UPDATE pending_actions
-                        SET status = 'FAILED',
-                            completed_at = ?,
-                            error_text = 'Lease expired during processing; requires reconciliation.'
-                        WHERE pending_id = ?
-                          AND status = 'PROCESSING'
-                          AND lease_expires_at IS NOT NULL
-                          AND lease_expires_at < ?
-                        """,
-                        (check_now, row["pending_id"], check_now),
-                    )
-                    if cur.rowcount == 1:
-                        conn.execute(
-                            "UPDATE session_action_counts SET action_count = MAX(0, action_count - 1) WHERE session_id = ?",
-                            (row["session_id"],),
-                        )
-                        self._pending.pop(row["pending_id"], None)
-                        reconciled.append(
-                            {
-                                "pending_id": row["pending_id"],
-                                "session_id": row["session_id"],
-                                "tool_name": row["tool_name"],
-                                "idempotency_key": row["idempotency_key"],
-                                "attempt_count": int(row["attempt_count"] or 0),
-                            }
-                        )
-                conn.commit()
-            finally:
-                conn.close()
+            reconciled = get_storage_backend().reconcile_stale_pending_actions(check_now)
+            for item in reconciled:
+                self._pending.pop(item["pending_id"], None)
         for item in reconciled:
             log_audit(
                 item["session_id"],
@@ -774,91 +395,22 @@ class ActionGuard:
         """Reconcile a FAILED action by re-claiming a lease and re-running with the same idempotency_key."""
         settings = get_settings()
         now = time.time()
-        self._ensure_pending_table()
-
-        pending: Optional[PendingAction] = None
-        outcome = "not_found"
-        err = ""
 
         with self._lock:
-            conn = get_connection()
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                row = conn.execute(
-                    "SELECT * FROM pending_actions WHERE pending_id = ?",
-                    (pending_id,),
-                ).fetchone()
-                if row is None:
-                    conn.commit()
-                    outcome = "not_found"
-                    err = f"Pending action '{pending_id}' not found."
-                else:
-                    pending = self._row_to_pending(row)
-                    if pending.session_id != session_id:
-                        conn.commit()
-                        outcome = "session_mismatch"
-                        err = "Session mismatch for pending action."
-                    elif pending.status == "COMPLETED":
-                        conn.commit()
-                        outcome = "already_completed"
-                        err = "Pending action already completed."
-                    elif pending.status != "FAILED":
-                        conn.commit()
-                        outcome = "invalid_state"
-                        err = f"Pending action is not in FAILED state (status: {pending.status})."
-                    else:
-                        current_hash = compute_args_hash(pending.tool_name, pending.args)
-                        if current_hash != pending.args_hash:
-                            conn.commit()
-                            outcome = "hash_mismatch"
-                            err = "Action hash mismatch; recovery blocked."
-                        else:
-                            row_cnt = conn.execute(
-                                "SELECT action_count FROM session_action_counts WHERE session_id = ?",
-                                (session_id,),
-                            ).fetchone()
-                            count = int(row_cnt["action_count"]) if row_cnt else 0
-                            if count >= settings.max_actions_per_session:
-                                conn.commit()
-                                outcome = "rate_limited"
-                                err = f"Rate limit exceeded: max {settings.max_actions_per_session} write actions per session."
-                            else:
-                                lease_expires_at = now + settings.action_lease_seconds
-                                cur = conn.execute(
-                                    """
-                                    UPDATE pending_actions
-                                    SET status = 'PROCESSING',
-                                        processing_started_at = ?,
-                                        lease_expires_at = ?,
-                                        completed_at = NULL,
-                                        error_text = NULL,
-                                        attempt_count = COALESCE(attempt_count, 0) + 1
-                                    WHERE pending_id = ? AND session_id = ? AND status = 'FAILED'
-                                    """,
-                                    (now, lease_expires_at, pending_id, session_id),
-                                )
-                                if cur.rowcount != 1:
-                                    conn.commit()
-                                    outcome = "invalid_state"
-                                    err = f"Pending action '{pending_id}' could not be claimed for recovery."
-                                else:
-                                    conn.execute(
-                                        """
-                                        INSERT INTO session_action_counts (session_id, action_count)
-                                        VALUES (?, 1)
-                                        ON CONFLICT(session_id) DO UPDATE SET action_count = action_count + 1
-                                        """,
-                                        (session_id,),
-                                    )
-                                    conn.commit()
-                                    self._pending.pop(pending_id, None)
-                                    outcome = "execute"
-            finally:
-                conn.close()
+            outcome, data, err = get_storage_backend().claim_failed_action_for_recovery(
+                pending_id=pending_id,
+                session_id=session_id,
+                now=now,
+                lease_seconds=settings.action_lease_seconds,
+                max_actions_per_session=settings.max_actions_per_session,
+            )
+            pending = self._dict_to_pending(data) if data is not None else None
+            if outcome == "claimed":
+                self._pending.pop(pending_id, None)
 
         if outcome == "already_completed":
             return {"executed": False, "error": err, "already_completed": True}
-        if outcome != "execute":
+        if outcome != "claimed":
             log_audit(session_id, "recover_rejected", tool_name=pending.tool_name if pending else None, payload={"pending_id": pending_id}, confirmed=False, result={"error": err})
             return {"executed": False, "error": err}
 

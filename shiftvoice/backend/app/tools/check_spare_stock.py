@@ -4,26 +4,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from backend.app.store.db import get_connection
+from backend.app.store.storage import get_storage_backend
 
 
 def check_spare_stock(part_id: str) -> dict[str, Any]:
     """Check spare part quantity and warehouse bin location."""
-    conn = get_connection()
-    try:
-        pid = part_id.strip().upper()
-        row = conn.execute(
-            "SELECT part_id, name, qty, bin FROM stock WHERE UPPER(part_id) = ?",
-            (pid,),
-        ).fetchone()
-        if row is None:
-            return {"found": False, "part_id": pid, "qty": 0, "bin": None}
-        return {
-            "found": True,
-            "part_id": row["part_id"],
-            "name": row["name"],
-            "qty": row["qty"],
-            "bin": row["bin"],
-        }
-    finally:
-        conn.close()
+    return get_storage_backend().get_spare_stock(part_id)

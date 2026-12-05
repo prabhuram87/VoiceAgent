@@ -63,11 +63,11 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   postgres-ci:
-    name: PostgreSQL Storage & Migration Integration
+    name: PostgreSQL & pgvector Storage Integration
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:16
+        image: pgvector/pgvector:pg16
         env:
           POSTGRES_USER: shiftvoice
           POSTGRES_PASSWORD: shiftvoice_ci_password

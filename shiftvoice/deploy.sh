@@ -19,6 +19,10 @@ CORS_ALLOWED_ORIGINS="${CORS_ALLOWED_ORIGINS:-https://shiftvoice-929502934701.us
 CMMS_MODE="${CMMS_MODE:?Set CMMS_MODE explicitly to disabled, sandbox, or live}"
 CMMS_BASE_URL="${CMMS_BASE_URL:-}"
 STORAGE_BACKEND="${STORAGE_BACKEND:-sqlite}"
+MAX_INSTANCES="${MAX_INSTANCES:-1}"
+CLOUD_SQL_INSTANCE="${CLOUD_SQL_INSTANCE:-}"
+DATABASE_URL_SECRET="${DATABASE_URL_SECRET:-SHIFTVOICE_DATABASE_URL}"
+DATABASE_URL_VERSION="${DATABASE_URL_VERSION:-latest}"
 
 # Secret Manager secret names & versions (values are NEVER passed in env vars or printed)
 DEMO_ACCESS_TOKEN_SECRET="${DEMO_ACCESS_TOKEN_SECRET:-SHIFTVOICE_DEMO_ACCESS_TOKEN}"
@@ -70,6 +74,23 @@ if [ "${CMMS_MODE}" = "live" ]; then
   REQUIRED_SECRETS+=("${CMMS_API_KEY_SECRET}")
 fi
 
+if [ "${STORAGE_BACKEND}" = "sqlite" ] && [ "${MAX_INSTANCES}" -gt 1 ]; then
+  echo "ERROR: Refusing MAX_INSTANCES=${MAX_INSTANCES} with STORAGE_BACKEND=sqlite. Use STORAGE_BACKEND=postgres for multi-instance Cloud Run." >&2
+  exit 1
+fi
+
+CLOUD_SQL_ARGS=()
+if [ "${STORAGE_BACKEND}" = "postgres" ]; then
+  if [ -z "${CLOUD_SQL_INSTANCE}" ]; then
+    echo "ERROR: STORAGE_BACKEND=postgres requires CLOUD_SQL_INSTANCE (project:region:instance)." >&2
+    exit 1
+  fi
+  validate_secret_ref "${DATABASE_URL_SECRET}" "${DATABASE_URL_VERSION}"
+  SECRETS_ARG="${SECRETS_ARG},DATABASE_URL=${DATABASE_URL_SECRET}:${DATABASE_URL_VERSION}"
+  REQUIRED_SECRETS+=("${DATABASE_URL_SECRET}")
+  CLOUD_SQL_ARGS+=(--add-cloudsql-instances "${CLOUD_SQL_INSTANCE}")
+fi
+
 AUTH_FLAG="--no-allow-unauthenticated"
 if [ "${ALLOW_UNAUTHENTICATED}" = "true" ]; then
   if [ -z "${DEMO_ACCESS_TOKEN_SECRET}" ]; then
@@ -111,7 +132,8 @@ gcloud run deploy "${SERVICE_NAME}" \
   --port 8080 \
   --timeout 3600 \
   --session-affinity \
-  --max-instances 1 \
+  --max-instances "${MAX_INSTANCES}" \
+  "${CLOUD_SQL_ARGS[@]}" \
   --set-secrets "${SECRETS_ARG}" \
   --set-env-vars "${ENV_VARS_ARG}"
 

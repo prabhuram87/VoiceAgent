@@ -39,6 +39,9 @@ def init_db(db_path: Optional[Path] = None) -> None:
 
 
 def equipment_exists(equipment_id: str, db_path: Optional[Path] = None) -> bool:
+    if db_path is None and get_settings().storage_backend.strip().lower() == "postgres":
+        from backend.app.store.storage import get_storage_backend
+        return get_storage_backend().equipment_exists(equipment_id)
     conn = get_connection(db_path)
     try:
         row = conn.execute("SELECT 1 FROM equipment WHERE id = ?", (equipment_id,)).fetchone()
@@ -57,6 +60,18 @@ def log_audit(
     result: Optional[dict[str, Any]] = None,
     db_path: Optional[Path] = None,
 ) -> None:
+    if db_path is None and get_settings().storage_backend.strip().lower() == "postgres":
+        from backend.app.store.storage import get_storage_backend
+        get_storage_backend().log_audit(
+            session_id=session_id,
+            event_type=event_type,
+            tool_name=tool_name,
+            payload=payload,
+            sources=sources,
+            confirmed=confirmed,
+            result=result,
+        )
+        return
     conn = get_connection(db_path)
     try:
         conn.execute(

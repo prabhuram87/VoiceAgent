@@ -7,13 +7,18 @@ from typing import Any, Optional
 from backend.app.config import get_settings
 from backend.app.rag.search import LocalKnowledgeSearch
 
-_search_backend: Optional[LocalKnowledgeSearch] = None
+_search_backend: Optional[Any] = None
 
 
-def get_search_backend() -> LocalKnowledgeSearch:
+def get_search_backend() -> Any:
     global _search_backend
     if _search_backend is None:
-        _search_backend = LocalKnowledgeSearch()
+        settings = get_settings()
+        if settings.storage_backend.strip().lower() == "postgres":
+            from backend.app.rag.pgvector_search import PostgresPgvectorSearch
+            _search_backend = PostgresPgvectorSearch(settings.database_url)
+        else:
+            _search_backend = LocalKnowledgeSearch()
     return _search_backend
 
 

@@ -8,7 +8,6 @@ import hashlib
 import hmac
 import json
 import secrets
-import sqlite3
 import threading
 import time
 from typing import Optional
@@ -16,7 +15,7 @@ from typing import Optional
 from fastapi import Header, HTTPException, Request
 
 from backend.app.config import Settings, get_settings
-from backend.app.store.db import get_connection
+from backend.app.store.storage import get_storage_backend
 
 _EPHEMERAL_TICKET_KEY = secrets.token_bytes(32)
 _NONCE_LOCK = threading.Lock()
@@ -188,31 +187,9 @@ def issue_ws_ticket(principal: str, settings: Optional[Settings] = None) -> tupl
 
 
 def _consume_ticket_jti(jti: str, expires_at: float) -> bool:
-    """Atomically record a ticket jti in SQLite; return False if already used."""
+    """Atomically record a ticket jti via StorageBackend; return False if already used."""
     with _NONCE_LOCK:
-        conn = get_connection()
-        try:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS ws_ticket_nonces (
-                    jti TEXT PRIMARY KEY,
-                    expires_at REAL NOT NULL
-                )
-                """
-            )
-            now = time.time()
-            conn.execute("DELETE FROM ws_ticket_nonces WHERE expires_at < ?", (now,))
-            try:
-                conn.execute(
-                    "INSERT INTO ws_ticket_nonces (jti, expires_at) VALUES (?, ?)",
-                    (jti, expires_at),
-                )
-                conn.commit()
-                return True
-            except sqlite3.IntegrityError:
-                return False
-        finally:
-            conn.close()
+        return get_storage_backend().consume_ws_nonce(jti, principal="ws", expires_at=expires_at)
 
 
 def verify_ws_ticket(ticket: str, settings: Optional[Settings] = None) -> Optional[str]:
