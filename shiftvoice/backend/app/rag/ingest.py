@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 import hashlib
 import json
 import logging
@@ -35,10 +38,14 @@ def lock_path_for(embeddings_path: Path) -> Path:
     return Path(f"{embeddings_path}.lock")
 
 
+
 @contextmanager
 def index_file_lock(embeddings_path: Path, shared: bool = False) -> Iterator[None]:
-    """Acquire an advisory fcntl.flock around index reads/writes."""
+    """Acquire an advisory fcntl.flock around index reads/writes (no-op on Windows)."""
     embeddings_path.parent.mkdir(parents=True, exist_ok=True)
+    if fcntl is None:
+        yield
+        return
     lock_path = lock_path_for(embeddings_path)
     mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
     with lock_path.open("a+", encoding="utf-8") as lock_file:

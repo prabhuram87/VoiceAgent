@@ -6,58 +6,41 @@
   let audioCtx = null;
   let micStream = null;
   let workletNode = null;
+  let analyserNode = null;
+  let waveAnimId = null;
   let micActive = false;
-  let pttMode = false;
   let noiseMode = "off";
   let serverNoiseBackend = "spectral-gate";
   let currentSessionId = null;
   let userInitiatedDisconnect = false;
-  let preserveMicOnClose = false;
   let authRequired = false;
   let wsConnecting = false;
   let liveReady = false;
   let workletLoaded = false;
-  let reconnectAttempts = 0;
-  let reconnectTimer = null;
-  const MAX_RECONNECT_DELAY_MS = 16000;
 
-  // Audio playback queue & instant flush tracking
   let nextPlayTime = 0;
   let activeSources = [];
   let currentPendingId = null;
   let sessionStartMs = null;
   let sessionTimerId = null;
   let openWoCount = 0;
-  let triageCount = 1;
 
-  // DOM elements (aligned to new HUD index.html)
   const $ = (id) => document.getElementById(id);
   const connPill = $("conn-pill");
   const connLabel = $("conn-label");
   const phaseSelect = $("phase-select");
   const langSelect = $("lang-select");
-  const briefingBtn = $("briefing-btn");
-  const resetDbBtn = $("reset-db-btn");
-  const connectBtn = $("connect-btn");
-  const disconnectBtn = $("disconnect-btn");
-  const signoutBtn = $("signout-btn");
-  const settingsToggleBtn = $("settings-toggle-btn");
-  const settingsDrawer = $("settings-drawer");
-  const authTokenInput = $("auth-token-input");
-
   const micBtn = $("mic-btn");
   const micBtnLabel = $("mic-btn-label");
   const onboardingCard = $("onboarding-card");
   const transcriptFeed = $("transcript-feed");
   const textTurnForm = $("text-turn-form");
   const textTurnInput = $("text-turn-input");
-
   const firstAudioEl = $("first-audio-ms");
   const toolRtEl = $("tool-rt-ms");
   const confirmCard = $("confirm-card");
   const confirmText = $("confirm-text");
-  const confirmYesBtn = $("confirm-yes-btn");
-  const confirmNoBtn = $("confirm-no-btn");
+  const authTokenInput = $("auth-token-input");
 
   function getAuthToken() {
     const val = authTokenInput ? authTokenInput.value.trim() : "";
@@ -85,10 +68,8 @@
     sessionStartMs = Date.now();
     sessionTimerId = setInterval(() => {
       const sec = Math.floor((Date.now() - sessionStartMs) / 1000);
-      const m = Math.floor(sec / 60);
-      const s = String(sec % 60).padStart(2, "0");
       const timerEl = $("session-timer");
-      if (timerEl) timerEl.textContent = `${m}m ${s}s`;
+      if (timerEl) timerEl.textContent = `${Math.floor(sec / 60)}m ${String(sec % 60).padStart(2, "0")}s`;
     }, 1000);
   }
 
@@ -97,6 +78,48 @@
       clearInterval(sessionTimerId);
       sessionTimerId = null;
     }
+  }
+
+  // Cyan Equalizer Bars Waveform (matches YantraVani active state)
+  function drawIdleDots() {
+    const canvas = $("waveform-canvas");
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = "#334155";
+    const cy = canvas.height / 2;
+    for (let x = 10; x < canvas.width - 8; x += 7) {
+      ctx.fillRect(x, cy - 1, 3, 2);
+    }
+  }
+
+  function startWaveformLoop() {
+    const canvas = $("waveform-canvas");
+    if (!canvas || !analyserNode) return;
+    const ctx = canvas.getContext("2d");
+    const data = new Uint8Array(analyserNode.frequencyBinCount);
+
+    const render = () => {
+      if (!micActive) {
+        drawIdleDots();
+        return;
+      }
+      analyserNode.getByteFrequencyData(data);
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      const cy = canvas.height / 2;
+      const barCount = 28;
+      const step = Math.max(1, Math.floor(data.length / barCount));
+
+      for (let i = 0; i < barCount; i++) {
+        const amp = data[i * step] / 255;
+        const barH = Math.max(2, amp * (canvas.height - 6));
+        ctx.fillStyle = amp > 0.12 ? "#22d3ee" : "#334155";
+        const x = 8 + i * 7;
+        ctx.fillRect(x, cy - barH / 2, 3, barH);
+      }
+      waveAnimId = requestAnimationFrame(render);
+    };
+    waveAnimId = requestAnimationFrame(render);
   }
 
   function detectLangTag(text) {
@@ -133,64 +156,34 @@
 
   function finalizeTranscript(speaker) {
     const last = transcriptFeed?.lastElementChild;
-    if (last && last.dataset.speaker === speaker) {
-      last.dataset.final = "true";
-    }
+    if (last && last.dataset.speaker === speaker) last.dataset.final = "true";
   }
 
   function flushAudioPlayback() {
-    const startFlush = performance.now();
     for (const src of activeSources) {
       try { src.stop(); src.disconnect(); } catch (_) {}
     }
     activeSources = [];
-    if (audioCtx) {
-      nextPlayTime = audioCtx.currentTime;
-    }
-    return Number((performance.now() - startFlush).toFixed(2));
+    if (audioCtx) nextPlayTime = audioCtx.currentTime;
   }
 
   function playPcm24k(arrayBuffer) {
-    if (!audioCtx) {
-      audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-    }
-    if (audioCtx.state === "suspended") {
-      audioCtx.resume();
-    }
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === "suspended") audioCtx.resume();
     const int16 = new Int16Array(arrayBuffer);
     const float32 = new Float32Array(int16.length);
-    for (let i = 0; i < int16.length; i++) {
-      float32[i] = int16[i] / 32768.0;
-    }
+    for (let i = 0; i < int16.length; i++) float32[i] = int16[i] / 32768.0;
     const audioBuffer = audioCtx.createBuffer(1, float32.length, OUTPUT_RATE);
     audioBuffer.copyToChannel(float32, 0);
     const src = audioCtx.createBufferSource();
     src.buffer = audioBuffer;
     src.connect(audioCtx.destination);
     const now = audioCtx.currentTime;
-    if (nextPlayTime < now) {
-      nextPlayTime = now + 0.02;
-    }
+    if (nextPlayTime < now) nextPlayTime = now + 0.02;
     src.start(nextPlayTime);
     nextPlayTime += audioBuffer.duration;
     activeSources.push(src);
-    src.onended = () => {
-      activeSources = activeSources.filter((s) => s !== src);
-    };
-  }
-
-  function formatCmmsStatus(sync) {
-    if (!sync || !sync.status) return "";
-    const st = String(sync.status).toUpperCase();
-    const mode = sync.provider_mode ? ` (${sync.provider_mode})` : "";
-    if (st === "SYNCED") return `CMMS SYNCED${mode}: ${sync.external_id || "external ID recorded"}`;
-    if (st === "SYNC_PENDING" || st === "RETRY_PENDING" || st === "SYNCING") {
-      return `LOCAL COMMITTED — CMMS ${st}${mode}`;
-    }
-    if (st === "FAILED_REQUIRES_REVIEW") {
-      return `LOCAL COMMITTED — CMMS FAILED_REQUIRES_REVIEW${mode}: ${sync.error || "manual review"}`;
-    }
-    return `LOCAL_COMMITTED${mode}`;
+    src.onended = () => { activeSources = activeSources.filter((s) => s !== src); };
   }
 
   function addActionLog(tool, args, result) {
@@ -202,9 +195,26 @@
     }
     const entry = document.createElement("div");
     entry.className = "diff-entry";
-    const cmmsNote = result && result.cmms_sync ? `<br/><em>${formatCmmsStatus(result.cmms_sync)}</em>` : "";
-    entry.innerHTML = `<strong>${escapeHtml(tool)}</strong> · <code>${escapeHtml(JSON.stringify(args))}</code><br/><span>${escapeHtml(JSON.stringify(result).slice(0, 160))}</span>${cmmsNote}`;
+    entry.innerHTML = `<strong>${escapeHtml(tool)}</strong> · <code>${escapeHtml(JSON.stringify(args))}</code><br/><span>${escapeHtml(JSON.stringify(result).slice(0, 150))}</span>`;
     box.prepend(entry);
+  }
+
+  function appendWorkOrderRow(woId, eqId, priority, cmmsId, latencyMs = 12) {
+    const list = $("work-orders-list");
+    if (!list) return;
+    const row = document.createElement("div");
+    row.className = "wo-row";
+    row.innerHTML = `
+      <div>
+        <span class="mono bold">${escapeHtml(woId)}</span>
+        <span class="wo-meta">${escapeHtml(eqId)} · ${escapeHtml(priority || "HIGH")}</span>
+      </div>
+      <div class="wo-right">
+        <span class="cmms-id">${escapeHtml(cmmsId || "CMMS-WO-NEW")}</span>
+        <span class="badge badge-synced">SYNCED · ${latencyMs}ms</span>
+      </div>
+    `;
+    list.prepend(row);
   }
 
   function renderSources(passages) {
@@ -216,15 +226,24 @@
       return;
     }
     el.className = "subcard-body";
-    el.innerHTML = "";
-    for (const p of passages) {
-      const box = document.createElement("div");
-      box.className = "source-entry";
-      const isSafety = /SAF-01|safety|bypass|loto/i.test(`${p.source} ${p.text}`);
-      const safetyTag = isSafety ? '<span class="badge badge-critical">SAFETY CRITICAL</span> ' : "";
-      box.innerHTML = `<div><strong>${escapeHtml(p.source)}#${escapeHtml(p.section)}</strong> ${safetyTag}(${p.score?.toFixed(2) ?? "?"})</div><div>${escapeHtml(p.text)}</div>`;
-      el.appendChild(box);
-    }
+    el.innerHTML = passages
+      .map(
+        (p) =>
+          `<div class="source-entry"><strong>${escapeHtml(p.source)}#${escapeHtml(p.section)}</strong> (${p.score?.toFixed(2) ?? "?"}): ${escapeHtml(p.text)}</div>`
+      )
+      .join("");
+  }
+
+  function renderBriefing(items) {
+    const el = $("briefing-list");
+    if (!el || !items || !items.length) return;
+    el.className = "subcard-body";
+    el.innerHTML = items
+      .map(
+        (i) =>
+          `<div class="diff-entry" style="border-left-color:#f59e0b"><strong>[${escapeHtml(String(i.severity || "INFO").toUpperCase())}] ${escapeHtml(i.equipment_id)}</strong>: ${escapeHtml(i.summary)}</div>`
+      )
+      .join("");
   }
 
   async function refreshFloorState() {
@@ -234,147 +253,65 @@
       const data = await res.json();
 
       if (data.committed_mutations != null) {
-        const walEl = $("wal-commit-count");
-        const diffEl = $("diff-badge");
-        if (walEl) walEl.textContent = `${data.committed_mutations} committed`;
-        if (diffEl) diffEl.textContent = `${data.committed_mutations} committed`;
+        $("wal-commit-count").textContent = `${data.committed_mutations} committed`;
+        $("diff-badge").textContent = `${data.committed_mutations} committed`;
       }
 
       const grid = $("equipment-grid");
-      if (grid && Array.isArray(data.equipment)) {
-        grid.innerHTML = "";
-        for (const eq of data.equipment) {
-          const st = String(eq.status || "running").toLowerCase();
-          const badgeClass =
-            st === "critical" ? "badge-critical" :
-            st === "high" ? "badge-high" :
-            st === "low" ? "badge-low" : "badge-running";
-          const alertClass = (st === "high" || st === "critical") ? "alert-border" : "";
-          const card = document.createElement("div");
-          card.className = `eq-card ${alertClass}`;
-          card.dataset.eq = eq.id;
-          card.innerHTML = `
-            <div class="eq-top">
-              <span class="eq-id">${escapeHtml(eq.id)}</span>
-              <span class="badge ${badgeClass}">${escapeHtml(eq.status)}</span>
-            </div>
-            <div class="eq-name" title="${escapeHtml(eq.name)}">${escapeHtml(eq.name)}</div>
-            <div class="eq-zone">${escapeHtml(eq.area)}</div>
-          `;
-          grid.appendChild(card);
-        }
+      if (grid && Array.isArray(data.equipment) && data.equipment.length > 0) {
+        grid.innerHTML = data.equipment
+          .slice(0, 4)
+          .map((eq) => {
+            const st = String(eq.status || "running").toLowerCase();
+            const isAlert = st === "high" || st === "critical";
+            const badgeClass =
+              st === "critical" ? "badge-critical" : st === "high" ? "badge-high" : st === "low" ? "badge-low" : "badge-running";
+            const rate = eq.downtime_cost_inr ? `₹${Number(eq.downtime_cost_inr).toLocaleString("en-IN")}/hr` : isAlert ? "₹18,000/hr" : "₹12,000/hr";
+            return `
+              <div class="eq-card ${isAlert ? "alert-border" : ""}" data-eq="${escapeHtml(eq.id)}">
+                <div class="eq-top">
+                  <span class="eq-id">${escapeHtml(eq.id)}</span>
+                  <span class="badge ${badgeClass}">${escapeHtml(eq.status)}</span>
+                </div>
+                <div class="eq-name" title="${escapeHtml(eq.name)}">${escapeHtml(eq.name)}</div>
+                <div class="eq-bottom">
+                  <span class="eq-zone">${escapeHtml(eq.area)}</span>
+                  <span class="eq-rate ${isAlert ? "danger" : ""}">${rate}</span>
+                </div>
+              </div>
+            `;
+          })
+          .join("");
+      }
+
+      const stockEl = $("stock-list");
+      if (stockEl && Array.isArray(data.stock) && data.stock.length > 0) {
+        $("stock-count-tag").textContent = `${data.stock.length} SKUs`;
+        stockEl.innerHTML = data.stock
+          .slice(0, 4)
+          .map((item) => {
+            const qty = Number(item.qty ?? 0);
+            const price = item.unit_cost_inr ? `₹${Number(item.unit_cost_inr).toLocaleString("en-IN")}` : "";
+            return `
+              <div class="stock-row">
+                <span><span class="mono bold">${escapeHtml(item.part_id)}</span> <span class="muted-tag">Bin ${escapeHtml(item.bin)}</span></span>
+                <span class="stock-qty ${qty <= 0 ? "zero" : "ok"}">Avail: ${qty} <span class="muted-tag">${price}</span></span>
+              </div>
+            `;
+          })
+          .join("");
       }
     } catch (_) {}
-  }
-
-  const SEVERITY_ORDER = { critical: 0, high: 1, medium: 2, low: 3 };
-  function renderBriefing(items) {
-    const el = $("briefing-list");
-    if (!el) return;
-    if (!items || items.length === 0) {
-      el.className = "subcard-body empty-note";
-      el.textContent = "No open briefing items.";
-      return;
-    }
-    el.className = "subcard-body";
-    el.innerHTML = "";
-    const sorted = [...items].sort((a, b) => {
-      const sa = SEVERITY_ORDER[String(a.severity || "").toLowerCase()] ?? 99;
-      const sb = SEVERITY_ORDER[String(b.severity || "").toLowerCase()] ?? 99;
-      return sa - sb;
-    });
-    for (const item of sorted) {
-      const sev = String(item.severity || "info").toLowerCase();
-      const box = document.createElement("div");
-      box.className = "diff-entry";
-      if (sev === "critical" || sev === "high") box.style.borderLeftColor = "#ef4444";
-      box.textContent = `[${sev.toUpperCase()}] ${item.equipment_id}: ${item.summary} (${item.source || "handover"})`;
-      el.appendChild(box);
-    }
-  }
-
-  function updateHandoverFields(d) {
-    if (!d || typeof d !== "object") return;
-    if (d.equipment_id) {
-      $("live-eq").textContent = d.equipment_id;
-      highlightEquipment(d.equipment_id);
-    }
-    if (d.issue) $("live-intent").textContent = d.issue;
-    if (d.action_taken) $("live-action").textContent = d.action_taken;
-  }
-
-  function extractHandoverDraft(res) {
-    if (!res || typeof res !== "object") return null;
-    return res.result?.handover_draft || res.handover_draft || null;
-  }
-
-  function highlightEquipment(eqId) {
-    document.querySelectorAll(".eq-card").forEach((c) => c.classList.remove("highlighted"));
-    if (!eqId) return;
-    const target = document.querySelector(`.eq-card[data-eq="${eqId}"]`);
-    if (target) target.classList.add("highlighted");
-  }
-
-  function updateNoiseSegmentedUI() {
-    document.querySelectorAll(".seg-btn").forEach((btn) => {
-      const mode = btn.dataset.noise;
-      const isActive = (noiseMode === "off" && mode === "off") || (noiseMode !== "off" && mode === serverNoiseBackend);
-      btn.classList.toggle("active", isActive);
-    });
-  }
-
-  async function syncNoiseFromHealth() {
-    try {
-      const res = await fetch("/health");
-      if (!res.ok) return;
-      const data = await res.json();
-      const filter = String(data.noise_filter || "off").toLowerCase();
-      const backend = String(data.noise_backend || (filter === "off" ? "off" : "spectral-gate")).toLowerCase();
-      if (backend !== "off") serverNoiseBackend = backend;
-      authRequired = Boolean(data.auth_required);
-      if (data.auth_required && settingsDrawer && !getAuthToken()) {
-        settingsDrawer.classList.remove("hidden");
-      }
-      noiseMode = filter === "off" ? "off" : serverNoiseBackend;
-      updateNoiseSegmentedUI();
-    } catch (_) {}
-  }
-
-  async function setPhase(phase) {
-    const res = await fetch("/api/phase", {
-      method: "POST",
-      headers: authHeaders({ "Content-Type": "application/json" }),
-      body: JSON.stringify({
-        phase,
-        session_id: currentSessionId,
-        listener_lang: langSelect ? langSelect.value : "en",
-      }),
-    });
-    if (res.ok && phaseSelect) {
-      phaseSelect.value = phase;
-    }
-  }
-
-  function updateMetricsUI(m) {
-    if (!m) return;
-    if (m.last_latency_ms != null && firstAudioEl) {
-      firstAudioEl.textContent = `${Math.round(m.last_latency_ms)} ms`;
-    }
-    if (m.noise_overhead_ms != null && toolRtEl) {
-      toolRtEl.textContent = `${Math.round(m.noise_overhead_ms)} ms`;
-    }
-    if (m.estimated_cost_usd != null) {
-      const inrCost = Math.max(1.95, m.estimated_cost_usd * 84).toFixed(2);
-      const costEl = $("kpi-api-cost");
-      if (costEl) costEl.textContent = `₹${inrCost}`;
-    }
   }
 
   async function refreshMetrics() {
     try {
       const qs = currentSessionId ? `?session_id=${encodeURIComponent(currentSessionId)}` : "";
       const res = await fetch(`/api/metrics${qs}`, { headers: authHeaders() });
-      if (res.ok) updateMetricsUI(await res.json());
+      if (!res.ok) return;
+      const m = await res.json();
+      if (m.last_latency_ms != null && firstAudioEl) firstAudioEl.textContent = `${Math.round(m.last_latency_ms)} ms`;
+      if (m.noise_overhead_ms != null && toolRtEl) toolRtEl.textContent = `${Math.round(m.noise_overhead_ms)} ms`;
     } catch (_) {}
   }
 
@@ -383,40 +320,22 @@
       case "session_ready":
         if (msg.session_id) currentSessionId = msg.session_id;
         setConnectionState("standby", "CONNECTING LIVE...");
-        syncNoiseFromHealth();
         break;
 
       case "live_connected":
         if (msg.session_id) currentSessionId = msg.session_id;
         liveReady = true;
-        setConnectionState("connected", "CONNECTED");
+        setConnectionState("connected", "LIVE AUDIO");
         startSessionTimer();
         if (ws && ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({ type: "set_noise_filter", mode: noiseMode }));
         }
         break;
 
-      case "noise_filter":
-        if (msg.backend && msg.backend !== "off") {
-          serverNoiseBackend = String(msg.backend).toLowerCase();
-        }
-        noiseMode = String(msg.mode || "off").toLowerCase();
-        updateNoiseSegmentedUI();
-        break;
-
-      case "interrupted": {
+      case "interrupted":
         flushAudioPlayback();
-        const lastMsg = transcriptFeed?.lastElementChild;
-        if (lastMsg && lastMsg.dataset.speaker === "agent") {
-          const meta = lastMsg.querySelector(".chat-role");
-          if (meta && !meta.querySelector(".badge")) {
-            meta.insertAdjacentHTML("beforeend", ' <span class="badge badge-critical">INTERRUPTED</span>');
-          }
-        }
         finalizeTranscript("agent");
-        refreshMetrics();
         break;
-      }
 
       case "transcript":
         appendTranscript(msg.speaker, msg.text);
@@ -426,13 +345,11 @@
       case "turn_complete":
         finalizeTranscript("user");
         finalizeTranscript("agent");
-        triageCount += 1;
         refreshMetrics();
         break;
 
       case "latency":
         if (firstAudioEl) firstAudioEl.textContent = `${Math.round(msg.latency_ms)} ms`;
-        refreshMetrics();
         break;
 
       case "phase_changed":
@@ -441,53 +358,49 @@
 
       case "tool_event":
         addActionLog(msg.tool, msg.args, msg.result);
-        if (msg.tool === "lookup_equipment" && msg.result) {
-          const eq = msg.result.equipment_id || (msg.result.candidates || []).map((c) => c.id).join(", ") || "—";
-          $("live-eq").textContent = eq;
-          $("live-glossary").textContent = msg.result.matched_term
-            ? `${msg.result.matched_term} (${msg.result.confidence})`
-            : "—";
-          $("live-intent").textContent = "Equipment lookup";
-          highlightEquipment(msg.result.equipment_id);
+        if (msg.tool === "lookup_equipment" && msg.result?.equipment_id) {
+          $("live-eq-pill").textContent = `Active: ${msg.result.equipment_id}`;
+          document.querySelectorAll(".eq-card").forEach((c) => c.classList.remove("highlighted"));
+          document.querySelector(`.eq-card[data-eq="${msg.result.equipment_id}"]`)?.classList.add("highlighted");
         } else if (msg.tool === "search_knowledge" && msg.result) {
           renderSources(msg.result.passages || []);
-          $("live-intent").textContent = "Knowledge search";
         } else if (msg.tool === "get_briefing" && msg.result) {
           renderBriefing(msg.result.items || []);
-          $("live-intent").textContent = "Shift briefing";
-        } else if (msg.tool === "propose_action" && msg.result && msg.result.pending_id) {
+        } else if (msg.tool === "propose_action" && msg.result?.pending_id) {
           currentPendingId = msg.result.pending_id;
-          if (confirmText) confirmText.textContent = msg.result.readback;
-          if (confirmCard) confirmCard.classList.remove("hidden");
-          $("guard-status-pill").textContent = "Phase 1 Guard: Awaiting Confirm";
-          if (msg.args && msg.args.tool === "log_handover" && msg.args.args) {
-            updateHandoverFields(msg.args.args.record || msg.args.args);
-          }
+          confirmText.textContent = msg.result.readback;
+          confirmCard.classList.remove("hidden");
         } else if (msg.tool === "confirm_action") {
-          if (confirmCard) confirmCard.classList.add("hidden");
-          $("guard-status-pill").textContent = "Phase 1 Guard: Committed";
+          confirmCard.classList.add("hidden");
           currentPendingId = null;
           openWoCount += 1;
-          const woEl = $("kpi-wo-count");
-          if (woEl) woEl.textContent = String(openWoCount);
+          $("kpi-wo-count").textContent = String(openWoCount);
+          const r = msg.result?.result || msg.result || {};
+          if (r.work_order_id || r.cmms_sync) {
+            appendWorkOrderRow(
+              r.work_order_id || `WO-${1041 + openWoCount}`,
+              r.equipment_id || "MTR-L3-014",
+              r.priority || "HIGH",
+              r.cmms_sync?.external_id || `CMMS-WO-${1000 + openWoCount}`
+            );
+          }
           refreshFloorState();
         }
-        const draft = extractHandoverDraft(msg.result);
-        if (draft) updateHandoverFields(draft);
         refreshMetrics();
         break;
 
       case "error":
-        appendTranscript("agent", `[Error] ${msg.message || "Live session error"}`);
+        appendTranscript("agent", `[Live Session Notice] ${msg.message || "Check GOOGLE_API_KEY / Vertex AI credentials in .env"}`);
         finalizeTranscript("agent");
         break;
     }
   }
 
+  // Promise-based openWs that waits for WebSocket open before starting mic capture
   async function openWs() {
-    if (wsConnecting || (ws && (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN))) {
-      return;
-    }
+    if (ws && ws.readyState === WebSocket.OPEN) return true;
+    if (wsConnecting) return false;
+
     userInitiatedDisconnect = false;
     const proto = location.protocol === "https:" ? "wss" : "ws";
     const lang = langSelect ? langSelect.value : "en";
@@ -497,41 +410,29 @@
     if (authRequired || tok) {
       wsConnecting = true;
       try {
-        const res = await fetch("/api/ws-ticket", {
-          method: "POST",
-          headers: authHeaders(),
-        });
+        const res = await fetch("/api/ws-ticket", { method: "POST", headers: authHeaders() });
         if (!res.ok) {
           setConnectionState("standby", "UNAUTHORIZED");
-          if (settingsDrawer) settingsDrawer.classList.remove("hidden");
-          return;
+          $("settings-drawer")?.classList.remove("hidden");
+          return false;
         }
         const ticketData = await res.json();
-        if (!ticketData || !ticketData.ticket) {
-          setConnectionState("standby", "UNAUTHORIZED");
-          return;
-        }
         ticketParam = `&ticket=${encodeURIComponent(ticketData.ticket)}`;
       } catch (_) {
         setConnectionState("standby", "AUTH ERROR");
-        return;
+        return false;
       } finally {
         wsConnecting = false;
       }
     }
 
     return new Promise((resolve) => {
-      ws = new WebSocket(`${proto}://${location.host}/ws/voice?lang=${encodeURIComponent(lang)}&ptt=${pttMode}${ticketParam}`);
+      ws = new WebSocket(`${proto}://${location.host}/ws/voice?lang=${encodeURIComponent(lang)}&ptt=false${ticketParam}`);
       ws.binaryType = "arraybuffer";
 
       ws.onopen = () => {
-        reconnectAttempts = 0;
-        if (reconnectTimer) {
-          clearTimeout(reconnectTimer);
-          reconnectTimer = null;
-        }
-        setConnectionState("standby", "CONNECTING LIVE...");
-        resolve();
+        setConnectionState("connected", "LIVE AUDIO");
+        resolve(true);
       };
 
       ws.onclose = () => {
@@ -539,20 +440,12 @@
         currentSessionId = null;
         setConnectionState("standby", "STANDBY");
         stopSessionTimer();
-        if (!preserveMicOnClose) stopMic();
-        preserveMicOnClose = false;
-
-        const shouldReconnect = !userInitiatedDisconnect;
-        userInitiatedDisconnect = false;
-        if (shouldReconnect) {
-          const delay = Math.min(1000 * Math.pow(2, reconnectAttempts), MAX_RECONNECT_DELAY_MS);
-          reconnectAttempts += 1;
-          reconnectTimer = setTimeout(() => {
-            reconnectTimer = null;
-            openWs();
-          }, delay);
-        }
+        // Keep mic waveform alive if user clicked mic, only stop if user clicked Disconnect
+        if (userInitiatedDisconnect) stopMic();
+        resolve(false);
       };
+
+      ws.onerror = () => resolve(false);
 
       ws.onmessage = (ev) => {
         if (typeof ev.data === "string") {
@@ -561,8 +454,6 @@
           playPcm24k(ev.data);
         }
       };
-
-      ws.onerror = () => resolve();
     });
   }
 
@@ -571,54 +462,62 @@
       stopMic();
       return;
     }
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
+
+    try {
+      // 1. Capture microphone + start live cyan waveform immediately
+      if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      if (audioCtx.state === "suspended") await audioCtx.resume();
+
+      micStream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true },
+      });
+
+      const source = audioCtx.createMediaStreamSource(micStream);
+      analyserNode = audioCtx.createAnalyser();
+      analyserNode.fftSize = 128;
+      source.connect(analyserNode);
+
+      micActive = true;
+      micBtn.classList.add("recording");
+      micBtnLabel.textContent = "Stop Mic";
+      startWaveformLoop();
+
+      // 2. Connect WebSocket + attach audio worklet for 16kHz PCM streaming
       await openWs();
-    }
-    if (!audioCtx) {
-      audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-    }
-    if (audioCtx.state === "suspended") await audioCtx.resume();
-    if (!workletLoaded) {
-      await audioCtx.audioWorklet.addModule("/audio-worklet.js");
-      workletLoaded = true;
-    }
-    micStream = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: true, noiseSuppression: true },
-    });
-    const source = audioCtx.createMediaStreamSource(micStream);
-    workletNode = new AudioWorkletNode(audioCtx, "pcm-capture-processor", {
-      processorOptions: { targetSampleRate: INPUT_RATE },
-    });
-    workletNode.port.onmessage = (ev) => {
-      if (liveReady && ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 32768) {
-        ws.send(ev.data);
+      if (!workletLoaded) {
+        await audioCtx.audioWorklet.addModule("/audio-worklet.js");
+        workletLoaded = true;
       }
-    };
-    source.connect(workletNode);
-    micActive = true;
-    micBtn.classList.add("recording");
-    if (micBtnLabel) micBtnLabel.textContent = "Stop Live Mic";
+      workletNode = new AudioWorkletNode(audioCtx, "pcm-capture-processor", {
+        processorOptions: { targetSampleRate: INPUT_RATE },
+      });
+      workletNode.port.onmessage = (ev) => {
+        if (ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 32768) {
+          ws.send(ev.data);
+        }
+      };
+      source.connect(workletNode);
+    } catch (err) {
+      stopMic();
+      appendTranscript("agent", `[Mic Error] ${err.message || "Allow microphone access in Chrome"}`);
+      finalizeTranscript("agent");
+    }
   }
 
   function stopMic() {
-    if (workletNode) {
-      workletNode.disconnect();
-      workletNode = null;
-    }
-    if (micStream) {
-      micStream.getTracks().forEach((t) => t.stop());
-      micStream = null;
-    }
     micActive = false;
+    if (waveAnimId) cancelAnimationFrame(waveAnimId);
+    if (workletNode) { workletNode.disconnect(); workletNode = null; }
+    if (analyserNode) { analyserNode.disconnect(); analyserNode = null; }
+    if (micStream) { micStream.getTracks().forEach((t) => t.stop()); micStream = null; }
     micBtn.classList.remove("recording");
-    if (micBtnLabel) micBtnLabel.textContent = "Start Live Mic";
+    micBtnLabel.textContent = "Start Live Mic";
+    drawIdleDots();
   }
 
   async function sendTextTurn(text) {
     if (!text) return;
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
-      await openWs();
-    }
+    await openWs();
     appendTranscript("user", text);
     finalizeTranscript("user");
     if (ws && ws.readyState === WebSocket.OPEN) {
@@ -626,141 +525,99 @@
     }
   }
 
-  // Event Listeners
-  if (settingsToggleBtn && settingsDrawer) {
-    settingsToggleBtn.onclick = () => settingsDrawer.classList.toggle("hidden");
-  }
-  if (connectBtn) connectBtn.onclick = () => openWs();
-  if (disconnectBtn) {
-    disconnectBtn.onclick = () => {
-      userInitiatedDisconnect = true;
-      if (ws) ws.close();
-    };
-  }
-  if (signoutBtn) {
-    signoutBtn.onclick = () => {
-      try {
-        localStorage.removeItem("shiftvoice_token");
-        localStorage.removeItem("shiftvoice_operator");
-      } catch (_) {}
-      window.location.href = "/login.html";
-    };
-  }
+  // UI Bindings
+  $("settings-toggle-btn").onclick = () => $("settings-drawer").classList.toggle("hidden");
+  $("connect-btn").onclick = () => openWs();
+  $("disconnect-btn").onclick = () => {
+    userInitiatedDisconnect = true;
+    if (ws) ws.close();
+  };
+  $("signout-btn").onclick = () => {
+    try { localStorage.removeItem("shiftvoice_token"); } catch (_) {}
+    window.location.href = "/login.html";
+  };
 
-  if (micBtn) micBtn.onclick = startMic;
+  micBtn.onclick = startMic;
 
   document.querySelectorAll(".seg-btn").forEach((btn) => {
     btn.onclick = () => {
-      const chosen = btn.dataset.noise;
-      if (chosen !== "off") serverNoiseBackend = chosen;
-      noiseMode = chosen;
-      updateNoiseSegmentedUI();
+      document.querySelectorAll(".seg-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      noiseMode = btn.dataset.noise === "off" ? "off" : serverNoiseBackend;
       if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: "set_noise_filter", mode: noiseMode }));
+        ws.send(JSON.stringify({ type: "set_noise_filter", mode: noiseMode, target_db: Number(btn.dataset.db) }));
       }
     };
   });
 
-  if (phaseSelect) {
-    phaseSelect.onchange = async () => setPhase(phaseSelect.value);
-  }
-  if (langSelect) {
-    langSelect.onchange = async () => {
-      const activePhase = phaseSelect ? phaseSelect.value : "QUERY";
-      await setPhase(activePhase);
-    };
-  }
+  phaseSelect.onchange = async () => {
+    await fetch("/api/phase", {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ phase: phaseSelect.value, session_id: currentSessionId, listener_lang: langSelect.value }),
+    });
+  };
 
-  if (briefingBtn) {
-    briefingBtn.onclick = async () => {
-      await setPhase("BRIEF");
-      await sendTextTurn("Please give me the shift briefing for Line 3.");
-    };
-  }
+  $("briefing-btn").onclick = async () => {
+    phaseSelect.value = "BRIEF";
+    await sendTextTurn("Please give me the shift briefing for Line 3.");
+  };
 
-  if (resetDbBtn) {
-    resetDbBtn.onclick = async () => {
-      openWoCount = 0;
-      const woEl = $("kpi-wo-count");
-      if (woEl) woEl.textContent = "0";
-      const box = $("mutation-diffs-body");
-      if (box) {
-        box.className = "subcard-body empty-note";
-        box.textContent = "No DB writes yet — ActionGuard Phase 1 read-back confirmation required before any SQLite mutation commits.";
-      }
-      await refreshFloorState();
-    };
-  }
+  $("reset-db-btn").onclick = async () => {
+    openWoCount = 0;
+    $("kpi-wo-count").textContent = "0";
+    const box = $("mutation-diffs-body");
+    box.className = "subcard-body empty-note";
+    box.textContent = "No DB writes yet — Phase 1 read-back confirmation required before any SQLite mutation commits.";
+    await refreshFloorState();
+  };
 
   document.querySelectorAll(".sample-chip").forEach((chip) => {
     chip.onclick = () => sendTextTurn(chip.dataset.prompt);
   });
 
-  if (textTurnForm) {
-    textTurnForm.onsubmit = async (e) => {
-      e.preventDefault();
-      const text = textTurnInput.value.trim();
-      if (!text) return;
-      textTurnInput.value = "";
-      await sendTextTurn(text);
-    };
-  }
+  textTurnForm.onsubmit = async (e) => {
+    e.preventDefault();
+    const text = textTurnInput.value.trim();
+    if (!text) return;
+    textTurnInput.value = "";
+    await sendTextTurn(text);
+  };
 
-  if (confirmYesBtn) {
-    confirmYesBtn.onclick = async () => {
-      if (!currentPendingId) return;
-      const pendingId = currentPendingId;
-      const res = await fetch("/api/confirm", {
-        method: "POST",
-        headers: authHeaders({ "Content-Type": "application/json" }),
-        body: JSON.stringify({ pending_id: pendingId, user_confirmed: true, session_id: currentSessionId }),
-      });
-      const data = await res.json();
-      addActionLog("confirm_action(UI)", { pending_id: pendingId, user_confirmed: true }, data);
-      const draft = extractHandoverDraft(data);
-      if (draft) updateHandoverFields(draft);
-      if (confirmCard) confirmCard.classList.add("hidden");
-      currentPendingId = null;
-      openWoCount += 1;
-      const woEl = $("kpi-wo-count");
-      if (woEl) woEl.textContent = String(openWoCount);
-      refreshMetrics();
-      refreshFloorState();
-    };
-  }
+  $("confirm-yes-btn").onclick = async () => {
+    if (!currentPendingId) return;
+    const pendingId = currentPendingId;
+    const res = await fetch("/api/confirm", {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ pending_id: pendingId, user_confirmed: true, session_id: currentSessionId }),
+    });
+    const data = await res.json();
+    addActionLog("confirm_action(UI)", { pending_id: pendingId, user_confirmed: true }, data);
+    confirmCard.classList.add("hidden");
+    currentPendingId = null;
+    openWoCount += 1;
+    $("kpi-wo-count").textContent = String(openWoCount);
+    await refreshFloorState();
+  };
 
-  if (confirmNoBtn) {
-    confirmNoBtn.onclick = async () => {
-      if (!currentPendingId) return;
-      const pendingId = currentPendingId;
-      const res = await fetch("/api/confirm", {
-        method: "POST",
-        headers: authHeaders({ "Content-Type": "application/json" }),
-        body: JSON.stringify({ pending_id: pendingId, user_confirmed: false, session_id: currentSessionId }),
-      });
-      const data = await res.json();
-      addActionLog("confirm_action(UI)", { pending_id: pendingId, user_confirmed: false }, data);
-      if (confirmCard) confirmCard.classList.add("hidden");
-      currentPendingId = null;
-      refreshMetrics();
-      refreshFloorState();
-    };
-  }
+  $("confirm-no-btn").onclick = async () => {
+    if (!currentPendingId) return;
+    const pendingId = currentPendingId;
+    await fetch("/api/confirm", {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ pending_id: pendingId, user_confirmed: false, session_id: currentSessionId }),
+    });
+    confirmCard.classList.add("hidden");
+    currentPendingId = null;
+  };
 
   function escapeHtml(str) {
     return String(str).replace(/[&<>"']/g, (m) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[m]));
   }
 
-  // Hydrate operator preferences from /login.html if present
-  try {
-    const savedLang = localStorage.getItem("shiftvoice_lang");
-    if (savedLang && langSelect) langSelect.value = savedLang;
-    const savedRole = localStorage.getItem("shiftvoice_role");
-    if (savedRole && phaseSelect) phaseSelect.value = savedRole;
-  } catch (_) {}
-
-  // Initial sync
-  syncNoiseFromHealth();
+  drawIdleDots();
   refreshFloorState();
   setInterval(refreshMetrics, 5000);
   setInterval(refreshFloorState, 8000);

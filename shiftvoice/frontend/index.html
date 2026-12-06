@@ -29,11 +29,11 @@
           </span>
           <span class="pill pill-model">⚡ Gemini Live <span>(Vertex AI · en-IN)</span></span>
           <span class="pill pill-sandbox">CMMS <strong>SANDBOX</strong></span>
-          <button id="settings-toggle-btn" class="icon-btn" title="Auth &amp; Session Settings" aria-label="Settings">⚙</button>
+          <button id="settings-toggle-btn" class="icon-btn" title="Auth &amp; Session Controls" aria-label="Settings">⚙</button>
         </div>
       </div>
 
-      <!-- SUB-BAR: LATENCY TELEMETRY & COMPACT CONTROLS -->
+      <!-- SUB-BAR: TELEMETRY & DECIBEL NOISE FILTER -->
       <div class="header-subbar">
         <div class="telemetry-group">
           <div class="metric-chip">
@@ -44,12 +44,13 @@
             <span class="metric-k">TOOL RT</span>
             <span id="tool-rt-ms" class="metric-v">— ms</span>
           </div>
-          <div class="segmented-control" role="group" aria-label="Noise Filter">
-            <span class="seg-label">🔊 Noise Filter</span>
-            <button type="button" class="seg-btn active" data-noise="off">OFF</button>
-            <button type="button" class="seg-btn" data-noise="rnnoise">RNNOISE</button>
-            <button type="button" class="seg-btn" data-noise="deepfilter">DEEPFILTER</button>
+          <div class="segmented-control" role="group" aria-label="Floor Noise Filter">
+            <span class="seg-label">🔊 Floor Noise</span>
+            <button type="button" class="seg-btn active" data-noise="off" data-db="0">OFF</button>
+            <button type="button" class="seg-btn" data-noise="on" data-db="75">75 dB</button>
+            <button type="button" class="seg-btn" data-noise="on" data-db="85">85 dB</button>
           </div>
+          <button id="reset-db-btn" class="btn btn-secondary">↻ Reset Demo DB</button>
         </div>
 
         <div class="action-group">
@@ -62,7 +63,6 @@
               <option value="CONFIRM">CONFIRM</option>
             </select>
           </label>
-
           <label class="compact-select">
             <span>Listener</span>
             <select id="lang-select">
@@ -71,16 +71,14 @@
               <option value="ta-en">Tanglish</option>
             </select>
           </label>
-
           <button id="briefing-btn" class="btn btn-secondary">📋 Start Briefing</button>
-          <button id="reset-db-btn" class="btn btn-secondary">↻ Reset Demo DB</button>
         </div>
       </div>
 
-      <!-- COLLAPSIBLE AUTH / TOKEN DRAWER -->
+      <!-- COLLAPSIBLE AUTH / SESSION DRAWER -->
       <div id="settings-drawer" class="settings-drawer hidden">
-        <input id="auth-token-input" type="password" placeholder="Bearer / WS Ticket Token" />
-        <button id="connect-btn" class="btn btn-primary">Connect Session</button>
+        <input id="auth-token-input" type="password" placeholder="Bearer / DEMO_ACCESS_TOKEN" />
+        <button id="connect-btn" class="btn btn-primary">Connect</button>
         <button id="disconnect-btn" class="btn btn-danger">Disconnect</button>
         <button id="signout-btn" class="btn btn-secondary">Sign Out</button>
       </div>
@@ -104,15 +102,15 @@
             <span id="mic-btn-label">Start Live Mic</span>
           </button>
           <div class="waveform-box" id="waveform-box" aria-hidden="true">
-            <canvas id="waveform-canvas" width="180" height="32"></canvas>
+            <canvas id="waveform-canvas" width="210" height="34"></canvas>
           </div>
         </div>
 
-        <!-- ONBOARDING PROMPT CARD (AUTO-HIDES ONCE CHAT STARTS) -->
+        <!-- ONBOARDING PROMPT CARD -->
         <div id="onboarding-card" class="onboarding-card">
           <h3>Speak in Hinglish, Tanglish, or English</h3>
           <p>
-            Try reporting a Packaging Line 3 fault, then interrupt mid-sentence when you inspect the equipment gauge.
+            Try reporting a Packaging Line 3 issue, then interrupt mid-sentence when you check the equipment gauge.
           </p>
           <div class="sample-prompts">
             <button type="button" class="sample-chip" data-prompt="Line 3 ka conveyor motor garam ho raha tha, maine bolt tight kiya, 8 baje vibration dobara check karna.">
@@ -121,8 +119,8 @@
             <button type="button" class="sample-chip" data-prompt="Rukko, MTR-L3-014 check kiya—bearing sound romba high-aa irukku, spare stock check pannunga!">
               "Rukko, MTR-L3-014 check kiya—bearing sound romba high-aa irukku, spare stock check pannunga!"
             </button>
-            <button type="button" class="sample-chip" data-prompt="Haan confirm karo, handover log karo aur urgent work order bana do">
-              "Haan confirm karo, handover log karo aur urgent work order bana do"
+            <button type="button" class="sample-chip" data-prompt="Haan confirm karo, Work Order bana do aur spare bearing reserve karo">
+              "Haan confirm karo, Work Order bana do aur spare bearing reserve karo"
             </button>
           </div>
         </div>
@@ -142,7 +140,7 @@
         </form>
       </section>
 
-      <!-- COLUMN 2: FLOOR STATE & REAL-TIME DB MUTATIONS -->
+      <!-- COLUMN 2: FLOOR STATE -> MUTATION DIFFS -> WORK ORDERS -> SPARE PARTS -->
       <section class="panel col-floor">
         <div class="panel-header">
           <div class="panel-title">
@@ -152,95 +150,119 @@
           <span class="panel-spec">SQLite WAL · <strong id="wal-commit-count">0 committed</strong></span>
         </div>
 
-        <!-- ACTIONGUARD DIFFS BOX -->
+        <!-- 1ST: FLOOR STATE EQUIPMENT GRID -->
+        <div id="equipment-grid" class="equipment-grid">
+          <div class="eq-card" data-eq="CNV-L3-001">
+            <div class="eq-top">
+              <span class="eq-id">CNV-L3-001</span>
+              <span class="badge badge-running">RUNNING</span>
+            </div>
+            <div class="eq-name">Line 3 Main Belt Conveyor</div>
+            <div class="eq-bottom">
+              <span class="eq-zone">Line 3 · Infeed</span>
+              <span class="eq-rate">₹12,000/hr</span>
+            </div>
+          </div>
+
+          <div class="eq-card alert-border" data-eq="MTR-L3-014">
+            <div class="eq-top">
+              <span class="eq-id">MTR-L3-014</span>
+              <span class="badge badge-critical">HIGH TEMP</span>
+            </div>
+            <div class="eq-name">Infeed Conveyor Drive Motor</div>
+            <div class="eq-bottom">
+              <span class="eq-zone">Line 3 · Drive Bay</span>
+              <span class="eq-rate danger">₹18,000/hr</span>
+            </div>
+          </div>
+
+          <div class="eq-card" data-eq="LBL-L3-002">
+            <div class="eq-top">
+              <span class="eq-id">LBL-L3-002</span>
+              <span class="badge badge-running">RUNNING</span>
+            </div>
+            <div class="eq-name">Front-Back Wrap Labeller</div>
+            <div class="eq-bottom">
+              <span class="eq-zone">Line 3 · Labelling</span>
+              <span class="eq-rate">₹9,500/hr</span>
+            </div>
+          </div>
+
+          <div class="eq-card" data-eq="CHK-L3-007">
+            <div class="eq-top">
+              <span class="eq-id">CHK-L3-007</span>
+              <span class="badge badge-running">RUNNING</span>
+            </div>
+            <div class="eq-name">Line 3 Inline Checkweigher</div>
+            <div class="eq-bottom">
+              <span class="eq-zone">Line 3 · QC</span>
+              <span class="eq-rate">₹8,000/hr</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- ACTIONGUARD PHASE 1 CONFIRMATION BANNER -->
+        <div id="confirm-card" class="subcard confirm-banner hidden">
+          <div class="subcard-header">
+            <span class="subcard-title amber-accent">⚠ ACTIONGUARD PHASE 1 READ-BACK</span>
+          </div>
+          <div id="confirm-text" class="confirm-msg"></div>
+          <div class="confirm-actions">
+            <button id="confirm-yes-btn" type="button" class="btn btn-primary">✓ Confirm &amp; Commit</button>
+            <button id="confirm-no-btn" type="button" class="btn btn-danger">✕ Reject</button>
+          </div>
+        </div>
+
+        <!-- 2ND: REAL-TIME SQLITE MUTATION DIFFS -->
         <div class="subcard">
           <div class="subcard-header">
             <span class="subcard-title green-accent">🗝 REAL-TIME SQLITE MUTATION DIFFS</span>
             <span id="diff-badge" class="muted-tag">0 committed</span>
           </div>
           <div id="mutation-diffs-body" class="subcard-body empty-note">
-            No DB writes yet — ActionGuard Phase 1 read-back confirmation required before any SQLite mutation commits.
+            No DB writes yet — Phase 1 read-back confirmation required before any SQLite mutation commits.
           </div>
         </div>
 
-        <!-- PACKAGING LINE 3 EQUIPMENT GRID -->
+        <!-- 3RD: WORK ORDERS · CMMS MIRROR -->
         <div class="subcard">
           <div class="subcard-header">
-            <span class="subcard-title cyan-accent">📦 PACKAGING LINE 3 ASSETS &amp; SPARES</span>
-            <span class="muted-tag">6 active bays</span>
+            <span class="subcard-title">📋 WORK ORDERS · CMMS MIRROR</span>
+            <span class="muted-tag">SANDBOX REST</span>
           </div>
-          <div id="equipment-grid" class="equipment-grid">
-            <div class="eq-card" data-eq="CHK-L3-007">
-              <div class="eq-top">
-                <span class="eq-id">CHK-L3-007</span>
-                <span class="badge badge-low">LOW</span>
+          <div id="work-orders-list" class="subcard-body">
+            <div class="wo-row">
+              <div>
+                <span class="mono bold">WO-1041</span>
+                <span class="wo-meta">MTR-L3-014 · HIGH</span>
               </div>
-              <div class="eq-name">Line 3 Inline Checkweigher</div>
-              <div class="eq-zone">Line 3 - QC</div>
-            </div>
-
-            <div class="eq-card alert-border" data-eq="CNV-L3-001">
-              <div class="eq-top">
-                <span class="eq-id">CNV-L3-001</span>
-                <span class="badge badge-high">HIGH</span>
+              <div class="wo-right">
+                <span class="cmms-id">CMMS-WO-1000</span>
+                <span class="badge badge-synced">SYNCED · 12ms</span>
               </div>
-              <div class="eq-name">Line 3 Main Belt Conveyor</div>
-              <div class="eq-zone">Line 3 - Infeed</div>
-            </div>
-
-            <div class="eq-card" data-eq="COD-L3-008">
-              <div class="eq-top">
-                <span class="eq-id">COD-L3-008</span>
-                <span class="badge badge-running">RUNNING</span>
-              </div>
-              <div class="eq-name">Line 3 Inkjet Batch Coder</div>
-              <div class="eq-zone">Line 3 - Labelling</div>
-            </div>
-
-            <div class="eq-card alert-border" data-eq="LBL-L3-002">
-              <div class="eq-top">
-                <span class="eq-id">LBL-L3-002</span>
-                <span class="badge badge-critical">CRITICAL</span>
-              </div>
-              <div class="eq-name">Line 3 Front-Back Wrap Labeller</div>
-              <div class="eq-zone">Line 3 - Labelling</div>
-            </div>
-
-            <div class="eq-card" data-eq="LBL-L3-003">
-              <div class="eq-top">
-                <span class="eq-id">LBL-L3-003</span>
-                <span class="badge badge-running">RUNNING</span>
-              </div>
-              <div class="eq-name">Line 3 Top Tamper-Seal Labeller</div>
-              <div class="eq-zone">Line 3 - Labelling</div>
-            </div>
-
-            <div class="eq-card alert-border" data-eq="MTR-L3-014">
-              <div class="eq-top">
-                <span class="eq-id">MTR-L3-014</span>
-                <span class="badge badge-high">HIGH</span>
-              </div>
-              <div class="eq-name">Line 3 Infeed Conveyor Motor</div>
-              <div class="eq-zone">Line 3 - Infeed</div>
             </div>
           </div>
         </div>
 
-        <!-- LIVE UNDERSTOOD AS & HANDOVER RECORD -->
+        <!-- 4TH: STORE SPARE-PARTS INVENTORY -->
         <div class="subcard">
           <div class="subcard-header">
-            <span class="subcard-title">UNDERSTOOD AS &amp; HANDOVER RECORD (LIVE)</span>
-            <span id="guard-status-pill" class="muted-tag">Phase 1 Guard: Armed</span>
+            <span class="subcard-title cyan-accent">📦 STORE SPARE-PARTS INVENTORY</span>
+            <span class="muted-tag" id="stock-count-tag">Live Stock</span>
           </div>
-          <div class="kv-grid">
-            <span class="kv-k">Equipment</span>
-            <span id="live-eq" class="kv-v mono">—</span>
-            <span class="kv-k">Intent</span>
-            <span id="live-intent" class="kv-v">Awaiting voice or text turn</span>
-            <span class="kv-k">Glossary Match</span>
-            <span id="live-glossary" class="kv-v">—</span>
-            <span class="kv-k">Proposed Action</span>
-            <span id="live-action" class="kv-v">None yet</span>
+          <div id="stock-list" class="subcard-body stock-list">
+            <div class="stock-row">
+              <span><span class="mono bold">BRG-6205-2RS</span> <span class="muted-tag">Bin A-04</span></span>
+              <span class="stock-qty ok">Avail: 4 <span class="muted-tag">₹1,850</span></span>
+            </div>
+            <div class="stock-row">
+              <span><span class="mono bold">TEMP-PT100-MTR</span> <span class="muted-tag">Bin B-14</span></span>
+              <span class="stock-qty ok">Avail: 2 <span class="muted-tag">₹2,100</span></span>
+            </div>
+            <div class="stock-row">
+              <span><span class="mono bold">BELT-DRV-L3</span> <span class="muted-tag">Bin D-02</span></span>
+              <span class="stock-qty ok">Avail: 2 <span class="muted-tag">₹2,900</span></span>
+            </div>
           </div>
         </div>
       </section>
@@ -257,22 +279,19 @@
 
         <!-- GROUNDED SOURCES BOX -->
         <div class="subcard">
-          <div class="subcard-header">
-            <span class="subcard-title">SOURCES &amp; CITATIONS</span>
-            <span class="muted-tag">min_score gated</span>
-          </div>
           <div id="sources-list" class="subcard-body empty-note">
-            English OEM manuals, SOPs &amp; past shift logs retrieved via Hinglish/Tanglish speech will pin here with exact section &amp; ticket citations.
+            English OEM manuals &amp; LOTO SOPs retrieved via Hinglish/Tanglish speech will pin here with exact page &amp; section citations.
           </div>
         </div>
 
         <!-- SHIFT BRIEFING SAFETY-FIRST BOX -->
         <div class="subcard">
           <div class="subcard-header">
-            <span class="subcard-title amber-accent">🛡 SHIFT BRIEFING ITEMS (SAFETY FIRST)</span>
+            <span class="subcard-title amber-accent">🛡 SHIFT BRIEFING &amp; LIVE INTENT</span>
+            <span id="live-eq-pill" class="muted-tag">Active: —</span>
           </div>
           <div id="briefing-list" class="subcard-body empty-note">
-            Click "Start Briefing" or say "briefing" to surface open safety overrides &amp; handover priorities.
+            Click "Start Briefing" or speak a fault to inspect safety overrides and live equipment intent.
           </div>
         </div>
 
@@ -292,11 +311,11 @@
               <div class="roi-value green-text"><span id="kpi-downtime">₹18,000</span> <small>/ hr</small></div>
             </div>
             <div class="roi-card">
-              <div class="roi-label">HANDOVER TIME SAVED</div>
-              <div class="roi-value amber-text"><span id="kpi-handover-saved">14 min</span> <small>vs paper log</small></div>
+              <div class="roi-label">EMERGENCY MARKUP SAVED</div>
+              <div class="roi-value amber-text"><span id="kpi-markup-saved">₹11,700</span> <small>vs spot buy</small></div>
             </div>
             <div class="roi-card">
-              <div class="roi-label">UNPLANNED STOP AVOIDED</div>
+              <div class="roi-label">OEM CALL-OUT AVOIDED</div>
               <div class="roi-value cyan-text">₹5k–₹15k <small>(<span id="kpi-wo-count">0</span> WO open)</small></div>
             </div>
           </div>
