@@ -3,176 +3,308 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ShiftVoice — Shop-Floor Voice HUD</title>
-  <link rel="stylesheet" href="/styles.css" />
+  <title>ShiftVoice — Shop-Floor Voice &amp; Handover HUD</title>
+  <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
-  <header class="topbar">
-    <div class="brand-group">
-      <div class="brand-mark" aria-hidden="true">SV</div>
-      <div>
-        <div class="brand-title">
-          <span>ShiftVoice</span>
-          <span class="hud-tag">LINE 3 · SHOP-FLOOR HUD</span>
+  <div class="hud-shell">
+    <!-- TOP BRAND & TELEMETRY HEADER -->
+    <header class="hud-header">
+      <div class="header-top">
+        <div class="brand-cluster">
+          <div class="brand-badge">SV</div>
+          <div class="brand-meta">
+            <div class="brand-title-row">
+              <h1>ShiftVoice</h1>
+              <span class="pill pill-amber">LINE 3 · SHOP-FLOOR HUD</span>
+            </div>
+            <p class="brand-subtitle">Packaging Line 3 · Hinglish / Tanglish ↔ English Maintenance Decision Agent</p>
+          </div>
         </div>
-        <div class="brand-sub">Packaging Line 3 · Hinglish / Tanglish / English · Vertex AI Gemini Live</div>
-      </div>
-    </div>
 
-    <div class="hud-status">
-      <span id="conn-status" class="pill disconnected" aria-live="polite">STANDBY</span>
-      <span id="phase-pill" class="pill phase">IDLE</span>
-      <span id="lang-badge" class="pill">Lang: auto</span>
-      <span class="pill hud-metric">FIRST-AUDIO <strong id="hud-first-audio">— ms</strong></span>
-      <span class="pill hud-metric">SQLite WAL · Atomic</span>
-    </div>
-
-    <div class="controls">
-      <select id="phase-select" aria-label="Phase override">
-        <option value="IDLE">Phase: IDLE</option>
-        <option value="CAPTURE">Phase: CAPTURE</option>
-        <option value="BRIEF">Phase: BRIEF</option>
-        <option value="QUERY">Phase: QUERY</option>
-        <option value="CONFIRM">Phase: CONFIRM</option>
-      </select>
-
-      <select id="lang-select" aria-label="Preferred language">
-        <option value="hi-en">Listener: Hinglish</option>
-        <option value="ta-en">Listener: Tanglish</option>
-        <option value="en">Listener: English</option>
-      </select>
-
-      <input id="auth-token-input" type="password" placeholder="Access Token" style="display:none; width:140px;" aria-label="Access Token" />
-      <button id="mic-mode-btn" type="button">Mic: Open</button>
-      <button id="noise-btn" type="button">Noise Filter: OFF</button>
-      <button id="briefing-btn" type="button">Start Briefing</button>
-      <button id="connect-btn" class="primary" type="button">Connect</button>
-      <button id="ptt-btn" type="button" style="display:none;">Hold to Talk</button>
-      <a id="login-link" href="/login.html" class="pill" style="text-decoration:none; color:inherit;">Sign In</a>
-      <button id="logout-btn" type="button" style="display:none;">Sign Out</button>
-    </div>
-  </header>
-
-  <main class="grid">
-    <!-- Column 1: Live Voice & Bilingual Transcript -->
-    <section class="col hud-panel">
-      <div class="panel-header">
-        <h2>1. LIVE VOICE &amp; BILINGUAL TRANSCRIPT</h2>
-        <span class="panel-sub">16kHz PCM In · 24kHz Out</span>
-      </div>
-
-      <div class="mic-bar">
-        <button id="mic-btn" class="mic-hero" type="button" disabled>Start Live Mic</button>
-        <div class="wave-box" aria-hidden="true">
-          <div class="wave-line" id="wave-line"></div>
+        <div class="status-cluster">
+          <span id="conn-pill" class="pill pill-status standby">
+            <span class="status-dot"></span>
+            <span id="conn-label">STANDBY</span>
+          </span>
+          <span class="pill pill-model">⚡ Gemini Live <span>(Vertex AI · en-IN)</span></span>
+          <span class="pill pill-sandbox">CMMS <strong>SANDBOX</strong></span>
+          <button id="settings-toggle-btn" class="icon-btn" title="Auth &amp; Session Settings" aria-label="Settings">⚙</button>
         </div>
       </div>
 
-      <div id="transcript-list" class="transcript-list" aria-live="polite" aria-label="Live transcript"></div>
-
-      <div class="text-bar">
-        <input id="text-input" type="text" aria-label="Text fallback message" placeholder="Type Hinglish / Tanglish / English turn..." />
-        <button id="send-text-btn" class="primary" type="button">Send</button>
-      </div>
-    </section>
-
-    <!-- Column 2: Floor State & Real-Time DB Mutations -->
-    <section class="col hud-panel">
-      <div class="panel-header">
-        <h2>2. FLOOR STATE &amp; REAL-TIME DB MUTATIONS</h2>
-        <span class="panel-sub">SQLite WAL · <span id="committed-count">0</span> committed</span>
-      </div>
-
-      <div id="floor-equipment-grid" class="floor-grid">
-        <div class="equip-card"><div class="equip-top"><span class="mono">MTR-L3-014</span><span class="badge warn">LOADING</span></div><div class="equip-name">Line 3 Equipment</div></div>
-      </div>
-
-      <div id="confirm-card" class="card confirm-card" style="display:none;" role="alertdialog" aria-labelledby="confirm-heading">
-        <div class="card-head">
-          <h3 id="confirm-heading">ACTION CONFIRMATION REQUIRED (120s TTL)</h3>
+      <!-- SUB-BAR: LATENCY TELEMETRY & COMPACT CONTROLS -->
+      <div class="header-subbar">
+        <div class="telemetry-group">
+          <div class="metric-chip">
+            <span class="metric-k">⚡ FIRST-AUDIO</span>
+            <span id="first-audio-ms" class="metric-v">— ms</span>
+          </div>
+          <div class="metric-chip">
+            <span class="metric-k">TOOL RT</span>
+            <span id="tool-rt-ms" class="metric-v">— ms</span>
+          </div>
+          <div class="segmented-control" role="group" aria-label="Noise Filter">
+            <span class="seg-label">🔊 Noise Filter</span>
+            <button type="button" class="seg-btn active" data-noise="off">OFF</button>
+            <button type="button" class="seg-btn" data-noise="rnnoise">RNNOISE</button>
+            <button type="button" class="seg-btn" data-noise="deepfilter">DEEPFILTER</button>
+          </div>
         </div>
-        <div id="confirm-text" class="confirm-body"></div>
-        <div class="confirm-actions">
-          <button id="confirm-yes-btn" class="success" type="button">YES — Confirm &amp; Commit</button>
-          <button id="confirm-no-btn" class="danger" type="button">NO — Cancel</button>
-        </div>
-      </div>
 
-      <div class="card">
-        <div class="card-head">
-          <h3>UNDERSTOOD AS &amp; HANDOVER RECORD (LIVE)</h3>
-        </div>
-        <div id="understood-box" class="kv-list">
-          <div class="kv-key">Equipment</div><div id="u-equipment" class="mono">—</div>
-          <div class="kv-key">Intent</div><div id="u-intent">—</div>
-          <div class="kv-key">Glossary Match</div><div id="u-glossary">—</div>
-        </div>
-        <hr class="sep" />
-        <div id="handover-fields" class="kv-list">
-          <div class="kv-key">Equipment</div><div id="h-equipment" class="mono">—</div>
-          <div class="kv-key">Issue</div><div id="h-issue">—</div>
-          <div class="kv-key">Action Taken</div><div id="h-action">—</div>
-          <div class="kv-key">Open Risk</div><div id="h-risk">—</div>
-          <div class="kv-key">Follow-up Due</div><div id="h-due">—</div>
-          <div class="kv-key">Owner</div><div id="h-owner">—</div>
+        <div class="action-group">
+          <label class="compact-select">
+            <span>Phase</span>
+            <select id="phase-select">
+              <option value="QUERY" selected>QUERY</option>
+              <option value="CAPTURE">CAPTURE</option>
+              <option value="BRIEF">BRIEF</option>
+              <option value="CONFIRM">CONFIRM</option>
+            </select>
+          </label>
+
+          <label class="compact-select">
+            <span>Listener</span>
+            <select id="lang-select">
+              <option value="en" selected>English</option>
+              <option value="hi-en">Hinglish</option>
+              <option value="ta-en">Tanglish</option>
+            </select>
+          </label>
+
+          <button id="briefing-btn" class="btn btn-secondary">📋 Start Briefing</button>
+          <button id="reset-db-btn" class="btn btn-secondary">↻ Reset Demo DB</button>
         </div>
       </div>
 
-      <div class="card">
-        <div class="card-head">
-          <h3>STORE SPARE-PARTS INVENTORY</h3>
-          <span class="panel-sub">SQLite Stock</span>
-        </div>
-        <div id="stock-list" class="list-scroll compact-list"></div>
+      <!-- COLLAPSIBLE AUTH / TOKEN DRAWER -->
+      <div id="settings-drawer" class="settings-drawer hidden">
+        <input id="auth-token-input" type="password" placeholder="Bearer / WS Ticket Token" />
+        <button id="connect-btn" class="btn btn-primary">Connect Session</button>
+        <button id="disconnect-btn" class="btn btn-danger">Disconnect</button>
+        <button id="signout-btn" class="btn btn-secondary">Sign Out</button>
       </div>
+    </header>
 
-      <div class="card">
-        <div class="card-head">
-          <h3>ACTION &amp; AUDIT LOG</h3>
+    <!-- 3-COLUMN MAIN WORKSPACE -->
+    <main class="hud-grid">
+      <!-- COLUMN 1: LIVE VOICE & BILINGUAL TRANSCRIPT -->
+      <section class="panel col-voice">
+        <div class="panel-header">
+          <div class="panel-title">
+            <span class="panel-icon cyan">((•))</span>
+            <h2>1. LIVE VOICE &amp; BILINGUAL TRANSCRIPT</h2>
+          </div>
+          <span class="panel-spec">16kHz PCM In · 24kHz Out</span>
         </div>
-        <div id="action-log" class="list-scroll"></div>
-      </div>
-    </section>
 
-    <!-- Column 3: Cited Enterprise Sources & Briefing -->
-    <section class="col hud-panel">
-      <div class="panel-header">
-        <h2>3. CITED ENTERPRISE SOURCES &amp; BRIEFING</h2>
-        <span class="panel-sub">Vertex RAG · Zero Hallucination</span>
-      </div>
-
-      <div class="card">
-        <div class="card-head">
-          <h3>SOURCES &amp; CITATIONS</h3>
-          <span class="panel-sub">min_score gated</span>
+        <div class="mic-bar">
+          <button id="mic-btn" class="btn-mic">
+            <span class="mic-icon">🎙</span>
+            <span id="mic-btn-label">Start Live Mic</span>
+          </button>
+          <div class="waveform-box" id="waveform-box" aria-hidden="true">
+            <canvas id="waveform-canvas" width="180" height="32"></canvas>
+          </div>
         </div>
-        <div id="sources-list" class="list-scroll tall-scroll">
-          <div class="item-box muted-box">No sources retrieved yet. Ask a maintenance question to see cited manuals &amp; tickets.</div>
-        </div>
-      </div>
 
-      <div class="card">
-        <div class="card-head">
-          <h3>SHIFT BRIEFING ITEMS (SAFETY FIRST)</h3>
+        <!-- ONBOARDING PROMPT CARD (AUTO-HIDES ONCE CHAT STARTS) -->
+        <div id="onboarding-card" class="onboarding-card">
+          <h3>Speak in Hinglish, Tanglish, or English</h3>
+          <p>
+            Try reporting a Packaging Line 3 fault, then interrupt mid-sentence when you inspect the equipment gauge.
+          </p>
+          <div class="sample-prompts">
+            <button type="button" class="sample-chip" data-prompt="Line 3 ka conveyor motor garam ho raha tha, maine bolt tight kiya, 8 baje vibration dobara check karna.">
+              "Line 3 ka conveyor motor garam ho raha tha, maine bolt tight kiya, 8 baje vibration dobara check karna."
+            </button>
+            <button type="button" class="sample-chip" data-prompt="Rukko, MTR-L3-014 check kiya—bearing sound romba high-aa irukku, spare stock check pannunga!">
+              "Rukko, MTR-L3-014 check kiya—bearing sound romba high-aa irukku, spare stock check pannunga!"
+            </button>
+            <button type="button" class="sample-chip" data-prompt="Haan confirm karo, handover log karo aur urgent work order bana do">
+              "Haan confirm karo, handover log karo aur urgent work order bana do"
+            </button>
+          </div>
         </div>
-        <div id="briefing-list" class="list-scroll">
-          <div class="item-box muted-box">Click "Start Briefing" or say "briefing".</div>
+
+        <!-- LIVE TRANSCRIPT STREAM -->
+        <div id="transcript-feed" class="transcript-feed hidden"></div>
+
+        <!-- TEXT FALLBACK INPUT -->
+        <form id="text-turn-form" class="text-turn-form">
+          <input
+            id="text-turn-input"
+            type="text"
+            placeholder="Type Hinglish / Tanglish turn (auto-connects session)..."
+            autocomplete="off"
+          />
+          <button type="submit" class="btn btn-send">➤ Send</button>
+        </form>
+      </section>
+
+      <!-- COLUMN 2: FLOOR STATE & REAL-TIME DB MUTATIONS -->
+      <section class="panel col-floor">
+        <div class="panel-header">
+          <div class="panel-title">
+            <span class="panel-icon amber">🛢</span>
+            <h2>2. FLOOR STATE &amp; REAL-TIME DB MUTATIONS</h2>
+          </div>
+          <span class="panel-spec">SQLite WAL · <strong id="wal-commit-count">0 committed</strong></span>
         </div>
-      </div>
-    </section>
-  </main>
 
-  <footer class="footer-metrics">
-    <span>Last Latency: <strong id="m-last">— ms</strong></span>
-    <span>Median (p50): <strong id="m-p50">— ms</strong></span>
-    <span>p95: <strong id="m-p95">— ms</strong></span>
-    <span>Audio Flush: <strong id="m-flush">— ms</strong></span>
-    <span>Noise Overhead: <strong id="m-noise">0 ms</strong></span>
-    <span>Interruptions: <strong id="m-interrupts">0</strong></span>
-    <span>Tokens (In / Out): <strong id="m-tokens">0 / 0</strong></span>
-    <span>Est. Cost: <strong id="m-cost">$0.0000</strong></span>
-  </footer>
+        <!-- ACTIONGUARD DIFFS BOX -->
+        <div class="subcard">
+          <div class="subcard-header">
+            <span class="subcard-title green-accent">🗝 REAL-TIME SQLITE MUTATION DIFFS</span>
+            <span id="diff-badge" class="muted-tag">0 committed</span>
+          </div>
+          <div id="mutation-diffs-body" class="subcard-body empty-note">
+            No DB writes yet — ActionGuard Phase 1 read-back confirmation required before any SQLite mutation commits.
+          </div>
+        </div>
 
-  <script src="/app.js"></script>
+        <!-- PACKAGING LINE 3 EQUIPMENT GRID -->
+        <div class="subcard">
+          <div class="subcard-header">
+            <span class="subcard-title cyan-accent">📦 PACKAGING LINE 3 ASSETS &amp; SPARES</span>
+            <span class="muted-tag">6 active bays</span>
+          </div>
+          <div id="equipment-grid" class="equipment-grid">
+            <div class="eq-card" data-eq="CHK-L3-007">
+              <div class="eq-top">
+                <span class="eq-id">CHK-L3-007</span>
+                <span class="badge badge-low">LOW</span>
+              </div>
+              <div class="eq-name">Line 3 Inline Checkweigher</div>
+              <div class="eq-zone">Line 3 - QC</div>
+            </div>
+
+            <div class="eq-card alert-border" data-eq="CNV-L3-001">
+              <div class="eq-top">
+                <span class="eq-id">CNV-L3-001</span>
+                <span class="badge badge-high">HIGH</span>
+              </div>
+              <div class="eq-name">Line 3 Main Belt Conveyor</div>
+              <div class="eq-zone">Line 3 - Infeed</div>
+            </div>
+
+            <div class="eq-card" data-eq="COD-L3-008">
+              <div class="eq-top">
+                <span class="eq-id">COD-L3-008</span>
+                <span class="badge badge-running">RUNNING</span>
+              </div>
+              <div class="eq-name">Line 3 Inkjet Batch Coder</div>
+              <div class="eq-zone">Line 3 - Labelling</div>
+            </div>
+
+            <div class="eq-card alert-border" data-eq="LBL-L3-002">
+              <div class="eq-top">
+                <span class="eq-id">LBL-L3-002</span>
+                <span class="badge badge-critical">CRITICAL</span>
+              </div>
+              <div class="eq-name">Line 3 Front-Back Wrap Labeller</div>
+              <div class="eq-zone">Line 3 - Labelling</div>
+            </div>
+
+            <div class="eq-card" data-eq="LBL-L3-003">
+              <div class="eq-top">
+                <span class="eq-id">LBL-L3-003</span>
+                <span class="badge badge-running">RUNNING</span>
+              </div>
+              <div class="eq-name">Line 3 Top Tamper-Seal Labeller</div>
+              <div class="eq-zone">Line 3 - Labelling</div>
+            </div>
+
+            <div class="eq-card alert-border" data-eq="MTR-L3-014">
+              <div class="eq-top">
+                <span class="eq-id">MTR-L3-014</span>
+                <span class="badge badge-high">HIGH</span>
+              </div>
+              <div class="eq-name">Line 3 Infeed Conveyor Motor</div>
+              <div class="eq-zone">Line 3 - Infeed</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- LIVE UNDERSTOOD AS & HANDOVER RECORD -->
+        <div class="subcard">
+          <div class="subcard-header">
+            <span class="subcard-title">UNDERSTOOD AS &amp; HANDOVER RECORD (LIVE)</span>
+            <span id="guard-status-pill" class="muted-tag">Phase 1 Guard: Armed</span>
+          </div>
+          <div class="kv-grid">
+            <span class="kv-k">Equipment</span>
+            <span id="live-eq" class="kv-v mono">—</span>
+            <span class="kv-k">Intent</span>
+            <span id="live-intent" class="kv-v">Awaiting voice or text turn</span>
+            <span class="kv-k">Glossary Match</span>
+            <span id="live-glossary" class="kv-v">—</span>
+            <span class="kv-k">Proposed Action</span>
+            <span id="live-action" class="kv-v">None yet</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- COLUMN 3: CITED ENTERPRISE SOURCES & ROI -->
+      <section class="panel col-sources">
+        <div class="panel-header">
+          <div class="panel-title">
+            <span class="panel-icon cyan">📖</span>
+            <h2>3. CITED ENTERPRISE SOURCES &amp; ROI</h2>
+          </div>
+          <span class="panel-spec">Vertex RAG · Zero Hallucination</span>
+        </div>
+
+        <!-- GROUNDED SOURCES BOX -->
+        <div class="subcard">
+          <div class="subcard-header">
+            <span class="subcard-title">SOURCES &amp; CITATIONS</span>
+            <span class="muted-tag">min_score gated</span>
+          </div>
+          <div id="sources-list" class="subcard-body empty-note">
+            English OEM manuals, SOPs &amp; past shift logs retrieved via Hinglish/Tanglish speech will pin here with exact section &amp; ticket citations.
+          </div>
+        </div>
+
+        <!-- SHIFT BRIEFING SAFETY-FIRST BOX -->
+        <div class="subcard">
+          <div class="subcard-header">
+            <span class="subcard-title amber-accent">🛡 SHIFT BRIEFING ITEMS (SAFETY FIRST)</span>
+          </div>
+          <div id="briefing-list" class="subcard-body empty-note">
+            Click "Start Briefing" or say "briefing" to surface open safety overrides &amp; handover priorities.
+          </div>
+        </div>
+
+        <!-- LIVE SESSION UNIT ECONOMICS (2x2 KPI GRID) -->
+        <div class="roi-panel">
+          <div class="roi-header">
+            <span class="roi-title">📈 LIVE SESSION UNIT ECONOMICS</span>
+            <span id="session-timer" class="roi-timer">0m 00s</span>
+          </div>
+          <div class="roi-grid">
+            <div class="roi-card">
+              <div class="roi-label">GEMINI LIVE API COST</div>
+              <div class="roi-value cyan-text"><span id="kpi-api-cost">₹1.95</span> <small>/ triage</small></div>
+            </div>
+            <div class="roi-card">
+              <div class="roi-label">LINE DOWNTIME AVERTED</div>
+              <div class="roi-value green-text"><span id="kpi-downtime">₹18,000</span> <small>/ hr</small></div>
+            </div>
+            <div class="roi-card">
+              <div class="roi-label">HANDOVER TIME SAVED</div>
+              <div class="roi-value amber-text"><span id="kpi-handover-saved">14 min</span> <small>vs paper log</small></div>
+            </div>
+            <div class="roi-card">
+              <div class="roi-label">UNPLANNED STOP AVOIDED</div>
+              <div class="roi-value cyan-text">₹5k–₹15k <small>(<span id="kpi-wo-count">0</span> WO open)</small></div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="app.js"></script>
 </body>
 </html>
